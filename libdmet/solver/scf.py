@@ -590,7 +590,6 @@ class UHFB(hf.RHF):
         self.max_cycle = MaxIter
         self.h1e = None
         self.ovlp = None
-        hf.get_grad = _UHFB_get_grad
 
     def get_veff(self, mol, dm, dm_last=0, vhf_last=0, hermi=1):
         assert self._eri is not None
@@ -669,10 +668,20 @@ class UHFB(hf.RHF):
             np.set_printoptions(threshold=1000)
         return mo_occ
 
+    def get_grad(self, mo_coeff, mo_occ, fock=None):
+        """
+        UHFB orbital gradient F_vo, without the RHF factor 2 (orbital
+        occupations are 0 or 1), i.e. the gradient of gen_g_hop_uhfb.
+        """
+        if fock is None:
+            dm1 = self.make_rdm1(mo_coeff, mo_occ)
+            fock = self.get_hcore(self.mol) + self.get_veff(self.mol, dm1)
+        return _UHFB_get_grad(mo_coeff, mo_occ, fock)
+
     def canonicalize(self, mo_coeff, mo_occ, fock=None):
         if fock is None:
             dm = self.make_rdm1(mo_coeff, mo_occ)
-            fock = self.get_hcore() + self.get_veff(mol, dm)
+            fock = self.get_hcore() + self.get_veff(self.mol, dm)
         coreidx = mo_occ == 1 # singly occupied
         viridx = mo_occ == 0
         openidx = ~(coreidx | viridx)
