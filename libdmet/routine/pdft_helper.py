@@ -179,7 +179,9 @@ def get_veff_lo_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     else:
         dm_ao = dm
     if getattr(ks, "dm_core_ao", None) is not None:
-        dm_ao += ks.dm_core_ao
+        # out of place: J, K and ecoul below use the valence dm (the core J, K
+        # are in hcore), and the caller's dm may be dm_ao itself
+        dm_ao = dm_ao + ks.dm_core_ao
 
     # ndim = 3 : dm.shape = (nkpts, nao, nao)
     ground_state = (isinstance(dm, np.ndarray) and dm.ndim == 3 and
@@ -244,6 +246,8 @@ def get_vxc_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
 
     .. note::
         This function will change the ks object.
+        For a KRKS_LO, dm and Vxc are in its LO basis (C_ao_lo) and the XC
+        density includes its dm_core_ao.
 
     Args:
         ks : an instance of :class:`RKS`
@@ -262,10 +266,13 @@ def get_vxc_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     kgks.check_numint(ks)
 
     # ZHC NOTE
-    if getattr(ks, "C_ao_lo", None) is not None:
-        dm = make_basis.transform_rdm1_to_ao(dm, ks.C_ao_lo)
-    if getattr(ks, "dm_core_ao", None) is not None:
-        dm += ks.dm_core_ao
+    # check the class, not the attributes: DFT+U objects have a C_ao_lo too
+    # (their U projectors), with dm and Vxc in the AO basis.
+    if isinstance(ks, KRKS_LO):
+        if ks.C_ao_lo is not None:
+            dm = make_basis.transform_rdm1_to_ao(dm, ks.C_ao_lo)
+        if ks.dm_core_ao is not None:
+            dm = dm + ks.dm_core_ao # out of place: the caller's dm is kept
 
     # ndim = 3 : dm.shape = (nkpts, nao, nao)
     ground_state = (isinstance(dm, np.ndarray) and dm.ndim == 3 and
@@ -288,7 +295,7 @@ def get_vxc_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
         t0 = logger.timer(ks, 'vxc', *t0)
 
     # ZHC NOTE
-    if getattr(ks, "C_ao_lo", None) is not None:
+    if isinstance(ks, KRKS_LO) and ks.C_ao_lo is not None:
         vxc = make_basis.transform_h1_to_lo(vxc, ks.C_ao_lo)
 
     vxc = lib.tag_array(vxc, ecoul=0.0, exc=exc, vj=None, vk=None)
@@ -297,6 +304,15 @@ def get_vxc_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
 class KRKS_LO(krks.KRKS):
     """
     RKS class adapted for PBCs with k-point sampling, in LO basis and allow frozen core.
+
+    Frozen core: dm is the valence density and get_veff builds J, K and ecoul
+    from dm alone, adding dm_core_ao (AO basis) only to the XC density, so
+    hcore must contain the core J - vk/2 in the LO basis, and energy_nuc the
+    nuclear repulsion plus the core energy without XC,
+    tr[(h + (J - vk/2)/2) dm_core_ao] / nkpts. J and vk are of dm_core_ao,
+    and vk is the exact exchange that get_veff uses,
+    hyb K + (alpha - hyb) K_lr(omega), with (omega, alpha, hyb) from
+    _numint.rsh_and_hybrid_coeff (hyb K for a global hybrid).
     """
     def __init__(self, cell, kpts=np.zeros((1,3)), xc='LDA,VWN',
                  C_ao_lo=None, dm_core_ao=None):
@@ -343,7 +359,9 @@ def get_veff_lo_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     else:
         dm_ao = dm
     if getattr(ks, "dm_core_ao", None) is not None:
-        dm_ao += ks.dm_core_ao
+        # out of place: J, K and ecoul below use the valence dm (the core J, K
+        # are in hcore), and the caller's dm may be dm_ao itself
+        dm_ao = dm_ao + ks.dm_core_ao
 
     # ndim = 4 : dm.shape = ([alpha,beta], nkpts, nao, nao)
     ground_state = (dm.ndim == 4 and dm.shape[0] == 2 and kpts_band is None)
@@ -401,6 +419,8 @@ def get_vxc_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
                  kpts=None, kpts_band=None):
     """
     XC functional for UKS, no JK.
+    For a KUKS_LO, dm and Vxc are in its LO basis (C_ao_lo) and the XC
+    density includes its dm_core_ao.
     """
     if cell is None: cell = ks.cell
     if dm is None: dm = ks.make_rdm1()
@@ -408,10 +428,13 @@ def get_vxc_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     t0 = (logger.process_clock(), logger.perf_counter())
     kgks.check_numint(ks)
 
-    if getattr(ks, "C_ao_lo", None) is not None:
-        dm = make_basis.transform_rdm1_to_ao(dm, ks.C_ao_lo)
-    if getattr(ks, "dm_core_ao", None) is not None:
-        dm += ks.dm_core_ao
+    # check the class, not the attributes: DFT+U objects have a C_ao_lo too
+    # (their U projectors), with dm and Vxc in the AO basis.
+    if isinstance(ks, KUKS_LO):
+        if ks.C_ao_lo is not None:
+            dm = make_basis.transform_rdm1_to_ao(dm, ks.C_ao_lo)
+        if ks.dm_core_ao is not None:
+            dm = dm + ks.dm_core_ao # out of place: the caller's dm is kept
 
     # ndim = 4 : dm.shape = ([alpha,beta], nkpts, nao, nao)
     ground_state = (dm.ndim == 4 and dm.shape[0] == 2 and kpts_band is None)
@@ -430,7 +453,7 @@ def get_vxc_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
                                         kpts=kpts, kpts_band=kpts_band)
         logger.debug(ks, 'nelec by numeric integration = %s', n)
         t0 = logger.timer(ks, 'vxc', *t0)
-    if getattr(ks, "C_ao_lo", None) is not None:
+    if isinstance(ks, KUKS_LO) and ks.C_ao_lo is not None:
         vxc = make_basis.transform_h1_to_lo(vxc, ks.C_ao_lo)
     vxc = lib.tag_array(vxc, ecoul=0.0, exc=exc, vj=None, vk=None)
     return vxc
@@ -438,6 +461,14 @@ def get_vxc_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
 class KUKS_LO(kuks.KUKS):
     """
     UKS class adapted for PBCs with k-point sampling, in LO basis and allow frozen core.
+
+    Frozen core: dm is the valence density and get_veff builds J, K and ecoul
+    from dm alone, adding dm_core_ao (AO basis, per spin) only to the XC
+    density. For a closed-shell core, hcore (the same for both spins) and
+    energy_nuc are as for KRKS_LO, with J and vk of the total (alpha + beta)
+    core: hcore contains the core J - vk/2 in the LO basis. With exact
+    exchange, an open-shell core would need a spin-dependent hcore, which
+    KUKS energy_elec does not accept.
     """
     def __init__(self, cell, kpts=np.zeros((1,3)), xc='LDA,VWN',
                  C_ao_lo=None, dm_core_ao=None):
