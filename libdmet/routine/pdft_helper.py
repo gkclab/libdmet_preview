@@ -18,7 +18,6 @@ from pyscf.pbc.scf import kuhf
 from pyscf.pbc.scf import kghf
 from pyscf.pbc.dft import gen_grid
 from pyscf.pbc.dft import rks
-from pyscf.pbc.dft import multigrid
 from pyscf.pbc.dft import krks
 from pyscf.pbc.dft import kuks
 from pyscf import __config__
@@ -169,6 +168,7 @@ def get_veff_lo_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if dm is None: dm = ks.make_rdm1()
     if kpts is None: kpts = ks.kpts
     t0 = (logger.process_clock(), logger.perf_counter())
+    kgks.check_numint(ks)
 
     omega, alpha, hyb = ks._numint.rsh_and_hybrid_coeff(ks.xc, spin=cell.spin)
     hybrid = abs(hyb) > 1e-10 or abs(alpha) > 1e-10
@@ -180,22 +180,6 @@ def get_veff_lo_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
         dm_ao = dm
     if getattr(ks, "dm_core_ao", None) is not None:
         dm_ao += ks.dm_core_ao
-
-    if not hybrid and isinstance(ks.with_df, multigrid.MultiGridFFTDF):
-        # ZHC NOTE
-        #n, exc, vxc = multigrid.nr_rks(ks.with_df, ks.xc, dm, hermi,
-        #                               kpts, kpts_band,
-        #                               with_j=True, return_j=False)
-        n, exc, vxc = multigrid.nr_rks(ks.with_df, ks.xc, dm_ao, hermi,
-                                       kpts, kpts_band,
-                                       with_j=True, return_j=False)
-        logger.debug(ks, 'nelec by numeric integration = %s', n)
-        t0 = logger.timer(ks, 'vxc', *t0)
-
-        # ZHC NOTE
-        if getattr(ks, "C_ao_lo", None) is not None:
-            vxc = make_basis.transform_h1_to_lo(vxc, ks.C_ao_lo)
-        return vxc
 
     # ndim = 3 : dm.shape = (nkpts, nao, nao)
     ground_state = (isinstance(dm, np.ndarray) and dm.ndim == 3 and
@@ -275,16 +259,13 @@ def get_vxc_krks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if dm is None: dm = ks.make_rdm1()
     if kpts is None: kpts = ks.kpts
     t0 = (logger.process_clock(), logger.perf_counter())
+    kgks.check_numint(ks)
 
     # ZHC NOTE
     if getattr(ks, "C_ao_lo", None) is not None:
         dm = make_basis.transform_rdm1_to_ao(dm, ks.C_ao_lo)
     if getattr(ks, "dm_core_ao", None) is not None:
         dm += ks.dm_core_ao
-
-    hybrid = False
-    if not hybrid and isinstance(ks.with_df, multigrid.MultiGridFFTDF):
-        raise NotImplementedError
 
     # ndim = 3 : dm.shape = (nkpts, nao, nao)
     ground_state = (isinstance(dm, np.ndarray) and dm.ndim == 3 and
@@ -352,6 +333,7 @@ def get_veff_lo_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if dm is None: dm = ks.make_rdm1()
     if kpts is None: kpts = ks.kpts
     t0 = (logger.process_clock(), logger.perf_counter())
+    kgks.check_numint(ks)
 
     omega, alpha, hyb = ks._numint.rsh_and_hybrid_coeff(ks.xc, spin=cell.spin)
     hybrid = abs(hyb) > 1e-10
@@ -362,16 +344,6 @@ def get_veff_lo_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
         dm_ao = dm
     if getattr(ks, "dm_core_ao", None) is not None:
         dm_ao += ks.dm_core_ao
-
-    if not hybrid and isinstance(ks.with_df, multigrid.MultiGridFFTDF):
-        n, exc, vxc = multigrid.nr_uks(ks.with_df, ks.xc, dm_ao, hermi,
-                                       kpts, kpts_band,
-                                       with_j=True, return_j=False)
-        logger.debug(ks, 'nelec by numeric integration = %s', n)
-        t0 = logger.timer(ks, 'vxc', *t0)
-        if getattr(ks, "C_ao_lo", None) is not None:
-            vxc = make_basis.transform_h1_to_lo(vxc, ks.C_ao_lo)
-        return vxc
 
     # ndim = 4 : dm.shape = ([alpha,beta], nkpts, nao, nao)
     ground_state = (dm.ndim == 4 and dm.shape[0] == 2 and kpts_band is None)
@@ -434,15 +406,12 @@ def get_vxc_kuks(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if dm is None: dm = ks.make_rdm1()
     if kpts is None: kpts = ks.kpts
     t0 = (logger.process_clock(), logger.perf_counter())
+    kgks.check_numint(ks)
 
     if getattr(ks, "C_ao_lo", None) is not None:
         dm = make_basis.transform_rdm1_to_ao(dm, ks.C_ao_lo)
     if getattr(ks, "dm_core_ao", None) is not None:
         dm += ks.dm_core_ao
-
-    hybrid = False
-    if not hybrid and isinstance(ks.with_df, multigrid.MultiGridFFTDF):
-        raise NotImplementedError
 
     # ndim = 4 : dm.shape = ([alpha,beta], nkpts, nao, nao)
     ground_state = (dm.ndim == 4 and dm.shape[0] == 2 and kpts_band is None)

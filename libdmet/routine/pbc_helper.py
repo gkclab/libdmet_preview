@@ -84,7 +84,8 @@ def kmf_symm_(kmf_symm):
             vk_bz = kpts_symm.transform_fock(vk_ibz)
         return vj_bz, vk_bz
 
-    def get_init_guess(cell=None, key='minao'):
+    def get_init_guess(cell=None, key='minao', s1e=None):
+        # s1e (full BZ) is not used: kmf_symm builds its own IBZ overlap.
         dm0 = kmf_symm.get_init_guess(cell, key)
         dm0 = kpts_symm.transform_fock(dm0)
         return dm0
@@ -1514,6 +1515,13 @@ def get_jk_ph(mf, cell=None, dm_kpts=None, hermi=0, kpts=None, kpts_band=None,
 
     return vj, vk
 
+def check_linear_dependency_ph(mf, s, verbose=None):
+    """
+    No orthogonalizer, i.e. eig solves the generalized eigenproblem in the full
+    AO space: the p-h transformed GHF needs all nao beta hole states (S^-1 - dm_beta).
+    """
+    return None
+
 class KGHFPH(pbc.scf.kghf.KGHF):
     """
     KGHF with P-H transform.
@@ -1521,6 +1529,8 @@ class KGHFPH(pbc.scf.kghf.KGHF):
     get_jk = get_jk_ph
 
     energy_elec = energy_elec_ghf
+
+    check_linear_dependency = check_linear_dependency_ph
 
 class KGKSPH(kgks.KGKS):
     """
@@ -1531,6 +1541,8 @@ class KGKSPH(kgks.KGKS):
     get_veff = kgks.get_veff_ph
 
     energy_elec = kgks.energy_elec
+
+    check_linear_dependency = check_linear_dependency_ph
 
 def frac_mu_(mf, nelec, mu0=None, tol=None):
     """
@@ -1558,7 +1570,8 @@ def frac_mu_(mf, nelec, mu0=None, tol=None):
     if is_khf:
         raise NotImplementedError
     else:
-        def eig(h, s):
+        def eig(h, s, overwrite=False, x=None):
+            # x is not used: the p-h counting of nelec needs all nao beta holes.
             nso = s.shape[-1]
             nao = nso // 2
 

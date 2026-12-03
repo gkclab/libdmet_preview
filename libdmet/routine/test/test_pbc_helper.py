@@ -2373,6 +2373,39 @@ def test_kukspu():
     Lat.analyze(mf)
     assert abs(mf_r.e_tot - mf.e_tot) < 1e-7
 
+    # newton (and pyscf >= 2.4 smearing_) returns an instance of a subclass of
+    # the DFT+U class, for which super(ks.__class__, ks).get_veff recursed
+    import copy
+    from pyscf.pbc.scf.addons import smearing_
+    for m in (mf, mf_r):
+        dm = m.make_rdm1()
+        veff = m.get_veff(dm=dm)
+        for m_sub in (m.newton(), smearing_(copy.copy(m), sigma=0.01)):
+            assert abs(m_sub.get_veff(dm=dm) - veff).max() < 1e-10
+
+    # J + V_xc of the k-point symmetry adapted DFT+U (krks_ksymm, kuks_ksymm;
+    # pyscf >= 2.1): veff at the IBZ equals the full BZ veff at ibz2bz
+    try:
+        from pyscf.pbc.dft import krks_ksymm
+    except ImportError:
+        krks_ksymm = None
+    if krks_ksymm is not None:
+        cell_s = cell.copy()
+        cell_s.space_group_symmetry = True
+        cell_s.build()
+        kpts_s = cell_s.make_kpts(kmesh, wrap_around=True,
+                                  space_group_symmetry=True,
+                                  time_reversal_symmetry=True)
+        for KSpU in (pbc_hp.KRKSpU, pbc_hp.KUKSpU):
+            m_s = KSpU(cell_s, kpts_s, U_idx=U_idx, U_val=U_val)
+            m = KSpU(cell_s, kpts_s.kpts, U_idx=U_idx, U_val=U_val)
+            dm_ibz = np.asarray(m_s.get_init_guess())
+            if dm_ibz.ndim == 4:
+                dm_ibz[1] *= 0.9 # spin polarized
+            veff = m.get_veff(dm=kpts_s.transform_dm(dm_ibz))
+            veff_ibz = m_s.get_veff(dm=dm_ibz)
+            assert abs(veff_ibz - veff[..., kpts_s.ibz2bz, :, :]).max() < 1e-10
+
     # with kpoints symmetry
     try:
         cell.space_group_symmetry=True
@@ -2479,7 +2512,75 @@ def test_ksymm():
     except TypeError:
         pass
 
+def test_ksymm_fresh():
+    """
+    kmf_symm_ on an SCF object without orbitals: kernel() starts from
+    get_init_guess (called with s1e since PySCF 2.6). Same energy as KRHF
+    without k-point symmetry.
+    """
+    import numpy as np
+    from pyscf.pbc import gto, scf
+    from libdmet.routine import pbc_helper as pbc_hp
+
+    cell = gto.Cell()
+    cell.a = np.diag([6.0, 6.0, 3.0])
+    cell.atom = 'H 3.0 3.0 0.75; H 3.0 3.0 2.25'
+    cell.basis = 'sto3g'
+    cell.space_group_symmetry = True
+    # small mesh for speed; odd nz: with nz = 10 or 12, KRHF without symmetry
+    # on pyscf 2.6 differs from the symmetric run by 2e-7 to 1e-6 (not >= 2.13)
+    cell.mesh = [21, 21, 11]
+    cell.verbose = 0
+    cell.build(unit='Angstrom')
+    kmesh = [1, 1, 3]
+
+    kmf = scf.KRHF(cell, cell.make_kpts(kmesh), exxdiv=None)
+    kmf.conv_tol = 1e-11
+    e_ref = kmf.kernel()
+
+    kpts_symm = cell.make_kpts(kmesh, space_group_symmetry=True,
+                               time_reversal_symmetry=True)
+    kmf = pbc_hp.kmf_symm_(scf.KRHF(cell, kpts_symm, exxdiv=None))
+    kmf.conv_tol = 1e-11
+    e = kmf.kernel()
+    assert abs(e - e_ref) < 1e-9
+
+def test_kgks_veff_collinear():
+    """
+    KGKS veff of a collinear (spin block-diagonal) dm equals
+    diag(veff_a, veff_b) of KUKS, for a GGA and a hybrid.
+    """
+    import numpy as np
+    from scipy.linalg import block_diag
+    from pyscf.pbc import gto, dft
+    from libdmet.routine import kgks
+
+    cell = gto.Cell()
+    cell.atom = 'H 0. 0. 0.; H 0. 0. 0.80'
+    cell.a = np.eye(3) * 3.0
+    cell.basis = 'gth-dzv'
+    cell.pseudo = 'gth-pade'
+    cell.mesh = [21, 21, 21]
+    cell.verbose = 0
+    cell.build(unit='A')
+    kpts = cell.make_kpts([2, 1, 1])
+    for xc in ('pbe', 'pbe0'):
+        kmf = dft.KUKS(cell, kpts, xc=xc)
+        dm = np.asarray(kmf.get_init_guess())
+        dm[1] *= 0.5
+        veff_u = kmf.get_veff(cell, dm)
+        nao = dm.shape[-1]
+        dm_g = np.asarray([block_diag(dm[0, k], dm[1, k]) for k in range(len(kpts))])
+        veff_g = kgks.KGKS(cell, kpts, xc=xc).get_veff(cell, dm_g)
+        assert abs(veff_g[:, :nao, :nao] - veff_u[0]).max() < 1e-10
+        assert abs(veff_g[:, nao:, nao:] - veff_u[1]).max() < 1e-10
+        assert abs(veff_g[:, :nao, nao:]).max() < 1e-10
+        assert abs(veff_g.ecoul - veff_u.ecoul) < 1e-10
+        assert abs(veff_g.exc - veff_u.exc) < 1e-10
+
 if __name__ == "__main__":
+    test_kgks_veff_collinear()
+    test_ksymm_fresh()
     test_pdft_lo_xc(xc="b3lyp")
     test_ksymm()
     test_krhf_smearing()
