@@ -37,11 +37,40 @@ def localize_bath(B, method, **kwargs):
         raise ValueError
     return B_local
 
+def site_init_guess(mo_coeff):
+    """
+    pyscf.lo.boys.atomic_init_guess with the orthonormal sites as the AOs
+    (S = 1, no orthogonalization): select the nmo sites idx with the largest
+    weight sum_i |C_pi|^2 and return the unitary u that minimizes
+    |C[idx] u - 1|_F, u = (U V^H)^H for the SVD C[idx] = U W V^H.
+
+    Args:
+        mo_coeff: (nsite, nmo) orthonormal orbitals in the site basis, real
+            or complex.
+
+    Returns:
+        u: (nmo, nmo) unitary (orthogonal for real mo_coeff); the columns of
+        mo_coeff u are jointly (least squares) closest to the sites idx.
+    """
+    nmo = mo_coeff.shape[1]
+    idx = np.sort(np.argsort(np.einsum('pi,pi->p', mo_coeff.conj(),
+                                       mo_coeff))[-nmo:])
+    u, w, vh = np.linalg.svd(mo_coeff[idx])
+    return np.dot(u, vh).conj().T
+
 class HubbardPM(lo.pipek.PM):
     def __init__(self, *args, **kwargs):
         lo.pipek.PM.__init__(self, *args, **kwargs)
         self.init_guess = 'rand'
-    def atomic_pops(self, mol, mo_coeff, method=None):
+        # site populations come from atomic_pops below: pyscf >= 2.14
+        # PM.gen_g_hop (and get_proj_data) use mol-based projectors unless
+        # pop_method is None
+        self.pop_method = None
+    def atomic_pops(self, mol, mo_coeff, method=None, mode=None):
+        # proj[p,i,j] = C_pi C_pj for orthonormal sites p;
+        # mode='pop' returns only the diagonal pop[p,i] = C_pi**2
+        if mode == 'pop':
+            return mo_coeff**2
         return np.einsum('pi,pj->pij', mo_coeff, mo_coeff)
     def get_init_guess(self, key='atomic'):
         '''Generate initial guess for localization.
@@ -49,11 +78,11 @@ class HubbardPM(lo.pipek.PM):
         Kwargs:
             key : str or bool
                 If key is 'atomic', initial guess is based on the projected
-                atomic orbitals. False
+                sites (site_init_guess). False
         '''
         nmo = self.mo_coeff.shape[1]
         if isinstance(key, str) and key.lower() == 'atomic':
-            u0 = atomic_init_guess(self.mol, self.mo_coeff)
+            u0 = site_init_guess(self.mo_coeff)
         else:
             u0 = np.eye(nmo)
         if (isinstance(key, str) and key.lower().startswith('rand')

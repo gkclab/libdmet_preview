@@ -31,7 +31,8 @@ import numpy
 from pyscf.lib import logger
 from pyscf.tools import mo_mapping
 from pyscf.lo import iao
-from pyscf.lo import orth, pipek
+from pyscf.lo import orth
+from pyscf.lo.ibo import PipekMezey
 from pyscf import __config__
 
 MINAO = getattr(__config__, 'lo_iao_minao', 'minao')
@@ -253,49 +254,6 @@ def get_offset(labels):
     offset.append(slice(last_i, i + 1))
     return offset
 
-def PipekMezey(mol, orbocc, iaos, s, exponent, minao=MINAO):
-    '''
-    Note this localization is slightly different to Knizia's implementation.
-    The localization here reserves orthogonormality during optimization.
-    Orbitals are projected to IAO basis first and the Mulliken pop is
-    calculated based on IAO basis (in function atomic_pops).  A series of
-    unitary matrices are generated and applied on the input orbitals.  The
-    intemdiate orbitals in the optimization and the finally localized orbitals
-    are all orthogonormal.
-
-    Examples:
-
-    >>> from pyscf import gto, scf
-    >>> from pyscf.lo import ibo
-    >>> mol = gto.M(atom='H 0 0 0; F 0 0 1', >>> basis='unc-sto3g')
-    >>> mf = scf.RHF(mol).run()
-    >>> pm = ibo.PM(mol, mf.mo_coeff[:,mf.mo_occ>0])
-    >>> loc_orb = pm.kernel()
-    '''
-
-    # Note: PM with Lowdin-orth IAOs is implemented in pipek.PM class
-    # TODO: Merge the implemenation here to pipek.PM
-
-    cs = numpy.dot(iaos.T.conj(), s)
-    s_iao = numpy.dot(cs, iaos)
-    iao_inv = numpy.linalg.solve(s_iao, cs)
-    iao_mol = iao.reference_mol(mol, minao=minao)
-
-    # Define the mulliken population of each atom based on IAO basis.
-    # proj[i].trace is the mulliken population of atom i.
-    def atomic_pops(mol, mo_coeff, method=None):
-        nmo = mo_coeff.shape[1]
-        proj = numpy.empty((mol.natm,nmo,nmo))
-        orb_in_iao = reduce(numpy.dot, (iao_inv, mo_coeff))
-        for i, (b0, b1, p0, p1) in enumerate(iao_mol.offset_nr_by_atom()):
-            csc = reduce(numpy.dot, (orb_in_iao[p0:p1].T, s_iao[p0:p1],
-                                     orb_in_iao))
-            proj[i] = (csc + csc.T) * .5
-        return proj
-    pm = pipek.PM(mol, orbocc)
-    pm.atomic_pops = atomic_pops
-    pm.exponent = exponent
-    return pm
 PM = Pipek = PipekMezey
 
 
