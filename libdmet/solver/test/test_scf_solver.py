@@ -396,6 +396,46 @@ def test_gooccd_solver():
     print ("diff to ref", abs(E - E_ref))
     assert abs(E - E_ref) < 1e-7
 
+def test_ooccd_fix_fcivec():
+    """
+    OO-CCD CI solver (CCDAsFCISolver) with restart and fix_fcivec: a second
+    call on the same integrals reuses the amplitudes and skips the CC kernel,
+    so its E_HF comes from the fix_fcivec branch (pyscf >= 2.1 eris no longer
+    carry e_hf). Both calls give the CCD energy of a fix_fcivec=False solver.
+    """
+    import numpy as np
+    import scipy.linalg as la
+    from pyscf import gto, scf, ao2mo
+    from libdmet.solver import cc
+    from libdmet.utils.misc import tile_eri
+
+    mol = gto.M(atom='H 0 0 0; F 0 0 1.2', basis='sto-3g', verbose=0)
+    mf = scf.RHF(mol).run()
+    C = mf.mo_coeff
+    nmo = C.shape[-1]
+    h1 = C.T @ mf.get_hcore() @ C
+    eri = ao2mo.full(mf._eri, C)
+    nelec = (mol.nelectron // 2, mol.nelectron // 2)
+    for ghf in (True, False):
+        if ghf:
+            norb = nmo * 2
+            h1s = la.block_diag(h1, h1)
+            h2s = ao2mo.restore(4, tile_eri(eri, eri, eri), norb)
+        else:
+            norb = nmo
+            h1s = np.array((h1, h1))
+            h2s = np.array((eri, eri, eri))
+        kw = dict(ghf=ghf, restricted=False, conv_tol=1e-10, conv_tol_normt=1e-8,
+                  verbose=0)
+        e_ref = cc.CCDAsFCISolver(**kw).kernel(h1s, h2s, norb, nelec,
+                                               ecore=mf.energy_nuc())[0]
+        # fname without a <fname>_u.npy in cwd: no rotation of the amplitudes
+        solver = cc.CCDAsFCISolver(restart=True, fix_fcivec=True,
+                                   fname='fix_fcivec', **kw)
+        for i in range(2):
+            e = solver.kernel(h1s, h2s, norb, nelec, ecore=mf.energy_nuc())[0]
+            assert abs(e - e_ref) < 1e-10
+
 def test_hf_scaled_beta():
     import numpy as np
     from scipy import linalg as la
@@ -640,6 +680,7 @@ if __name__ == "__main__":
     test_gmp2_smearing()
     test_uooccd_solver()
     test_gooccd_solver()
+    test_ooccd_fix_fcivec()
     test_rhf_beta()
     test_hf_scaled_beta()
     test_oomp2_solver()

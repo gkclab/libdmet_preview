@@ -465,6 +465,42 @@ def test_cc_restart():
     rdm1_2, E_2 = solver.run(Ham, nelec=mol.nelectron, dm0=rdm1_mf, restart=True, basis=basis)
     assert abs(E_2 - E) < 1e-8
 
+def test_cc_e_hf():
+    """
+    CCSD total energy is E_HF + E_corr, with E_HF the energy of the CC
+    reference (mo_coeff, mo_occ) for the full Hamiltonian (pyscf RHF):
+    (1) scaled-exchange (alpha = 0.5) reference of HF, whose SCF e_tot is the
+        alpha-scaled energy;
+    (2) smeared (beta = 5) reference of an H4 chain from the default newton
+        SCF: newton has no orbital rotation when every occupation is
+        fractional, so it stops at the initial guess, and its final
+        canonicalization leaves the SCF e_tot stale;
+    (3) custom occupations (mo_occ_custom) of the H4 reference.
+    """
+    import numpy as np
+    import pyscf
+    from libdmet.system.integral import Integral
+    from libdmet.solver import impurity_solver
+
+    h4 = 'H 0 0 0; H 0 0 1.6; H 0 0 3.2; H 0 0 4.8'
+    for atom, alpha, beta, kwargs in [
+            ('H 0 0 0; F 0 0 1.1', 0.5, np.inf, {}),
+            (h4, 1.0, 5.0, {}),
+            (h4, 1.0, np.inf, {'mo_occ_custom': np.array([2., 1.5, 0.5, 0.])})]:
+        mol = pyscf.M(atom=atom, basis='sto3g', verbose=0)
+        myhf = mol.HF().run()
+        Ham = Integral(mol.nao_nr(), True, False, myhf.energy_nuc(),
+                       {"cd": myhf.get_hcore()[None]}, {"ccdd": myhf._eri[None]},
+                       ovlp=myhf.get_ovlp())
+        solver = impurity_solver.CCSD(restricted=True, tol=1e-10, alpha=alpha,
+                                      beta=beta, approx_l=True)
+        rdm1, E = solver.run(Ham, nelec=mol.nelectron, **kwargs)
+
+        mf = solver.cisolver._scf
+        assert mf.converged
+        e_hf = myhf.energy_tot(dm=mf.make_rdm1(mf.mo_coeff, mf.mo_occ))
+        assert abs(E - (e_hf + solver.cisolver.e_corr)) < 1e-8
+
 def test_ao2mo_uhf():
     import numpy as np
     from pyscf import gto, ao2mo
@@ -617,6 +653,7 @@ if __name__ == "__main__":
     test_exp_val_uccsd()
     test_exp_val_gccsd()
     test_cc_restart()
+    test_cc_e_hf()
     test_exp_val_rccsd()
     test_uccsd_t()
     test_rccsd()

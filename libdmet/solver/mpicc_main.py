@@ -110,7 +110,9 @@ def main(gcc_inp_file):
     if mo_coeff_custom is not None:
         log.info("Use customized MO as reference.")
         mf.mo_coeff = mo_coeff_custom
-        mf.e_tot = mf.energy_tot()
+    # E_HF of the CC reference (mo_coeff, mo_occ) with alpha = 1: mpi4pyscf
+    # GGCCSD / GGCCD take e_hf from mf.e_tot (with any pyscf version)
+    mf.e_tot = mf.energy_tot()
 
     if ccd:
         drv = mpicc.GGCCD

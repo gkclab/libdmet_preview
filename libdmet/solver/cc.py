@@ -697,7 +697,12 @@ class CCSD(object):
         if "mo_coeff_custom" in kwargs:
             log.info("Use customized MO as reference.")
             self.scfsolver.mf.mo_coeff = kwargs["mo_coeff_custom"]
-            self.scfsolver.mf.e_tot = self.scfsolver.mf.energy_tot()
+        # E_HF of the CC reference (mo_coeff, mo_occ) with alpha = 1. CC takes
+        # e_hf from mf.e_tot (pyscf >= 2.8 if mf is converged and mo_coeff is
+        # unchanged; Krylov, RK-ITE and linear GCCSD always), which is stale
+        # after the changes above or after the final canonicalization of
+        # newton with fractional occupations.
+        self.scfsolver.mf.e_tot = self.scfsolver.mf.energy_tot()
 
         log.debug(2, "CC solver: mean-field rdm1: \n%s",
                   self.scfsolver.mf.make_rdm1())
@@ -2317,7 +2322,9 @@ class CCDAsFCISolver(object):
                     l1, l2 = self.mycc.solve_lambda(l1, l2, eris=eris)
 
             if self.fix_fcivec:
-                self.mycc.e_hf = getattr(eris, 'e_hf', None)
+                # E_HF of fake_hf at its (mo_coeff, mo_occ), as computed by the
+                # kernel branch (pyscf >= 2.1 eris no longer carry e_hf)
+                self.mycc.e_hf = fake_hf.energy_tot()
                 self.mycc.e_corr = self.mycc.energy(t1=t1, t2=t2, eris=eris)
 
             e_tot = self.mycc.e_tot
@@ -2394,7 +2401,9 @@ class CCDAsFCISolver(object):
                     l1, l2 = self.mycc.solve_lambda(l1, l2, eris=eris)
 
             if self.fix_fcivec:
-                self.mycc.e_hf = getattr(eris, 'e_hf', None)
+                # E_HF of fake_hf at its (mo_coeff, mo_occ), as computed by the
+                # kernel branch (pyscf >= 2.1 eris no longer carry e_hf)
+                self.mycc.e_hf = fake_hf.energy_tot()
                 self.mycc.e_corr = self.mycc.energy(t1=t1, t2=t2, eris=eris)
 
             e_tot = self.mycc.e_tot

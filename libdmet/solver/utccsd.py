@@ -367,7 +367,10 @@ class UTCCSD(object):
         if "mo_coeff_custom" in kwargs:
             log.info("Use customized MO as CC reference.")
             self.scfsolver.mf.mo_coeff = kwargs["mo_coeff_custom"]
-            self.scfsolver.mf.e_tot = self.scfsolver.mf.energy_tot()
+        # E_HF of the CC reference (mo_coeff, mo_occ) with alpha = 1. pyscf >= 2.8
+        # CC takes e_hf from mf.e_tot if mf is converged and mo_coeff is
+        # unchanged, which is stale after the changes above.
+        self.scfsolver.mf.e_tot = self.scfsolver.mf.energy_tot()
 
         log.debug(2, "CC solver: mean-field rdm1: \n%s",
                   self.scfsolver.mf.make_rdm1())
