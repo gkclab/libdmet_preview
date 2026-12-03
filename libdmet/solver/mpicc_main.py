@@ -146,9 +146,10 @@ def main(gcc_inp_file):
         mycc.nocc = nocc
 
     if restart:
-        mycc.restore_from_h5(fname=fcc_name, umat=umat)
+        # approx_l: lambda = t of this call; solve_lambda keeps restored ones
+        mycc.restore_from_h5(fname=fcc_name, umat=umat, only_t=approx_l)
 
-    e_gcc, t1_gcc, t2_gcc = mycc.kernel()
+    mycc.kernel()
     l1_gcc, l2_gcc        = mycc.solve_lambda(approx_l=approx_l)
 
     mycc.save_amps(fname=fcc_name)
@@ -163,7 +164,8 @@ def main(gcc_inp_file):
     if calc_rdm2:
         rdm2_gcc = mycc.make_rdm2(ao_repr=ao_repr)
 
-    np.save(e_file,       e_gcc)
+    # total energy E_HF + E_corr (H0 included), as the serial CC solvers return
+    np.save(e_file,       mycc.e_tot)
     frdm = h5py.File(rdm_file, 'w')
     frdm["rdm1"] = np.asarray(rdm1_gcc)
     if calc_rdm2:
