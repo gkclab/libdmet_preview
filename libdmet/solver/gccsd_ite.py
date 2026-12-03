@@ -651,23 +651,26 @@ def kernel_minres(mycc, eris=None, t1=None, t2=None, max_cycle=50, tol=1e-8,
     if mycc.precond == 'finv':
         def mop(x):
             return mycc.precond_finv(x, eris)
-        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop)
+        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop,
+                                dtype=x0.dtype)
     elif mycc.precond == 'diag':
         def mop(x):
             return mycc.precond_diag(x, eris)
-        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop)
+        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop,
+                                dtype=x0.dtype)
     else:
         M = None
 
     if mycc.method == 'krylov':
         inner_m = mycc.inner_m
         outer_k = mycc.outer_k
+        # inner_rtol is lgmres' rtol: scipy >= 1.12 (tol was removed in 1.14)
         res = opt.root(f_res, x0, method='krylov',
                        options={'fatol': tolnormt, 'tol_norm': safe_max_abs,
                                 'disp': True, 'maxiter': max_cycle // inner_m,
                                 'line_search': 'wolfe',
                                 'jac_options': {'rdiff': 1e-6, 'inner_maxiter': 100,
-                                                'inner_inner_m': inner_m, 'inner_tol': tolnormt * 0.5,
+                                                'inner_inner_m': inner_m, 'inner_rtol': tolnormt * 0.5,
                                                 'outer_k': outer_k, 'inner_M': M}
                                })
     elif mycc.method == 'df-sane':
@@ -722,23 +725,26 @@ def __kernel_lambda_minres(mycc, eris=None, t1=None, t2=None, l1=None, l2=None,
     if mycc.precond == 'finv':
         def mop(x):
             return mycc.precond_finv(x, eris)
-        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop)
+        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop,
+                                dtype=x0.dtype)
     elif mycc.precond == 'diag':
         def mop(x):
             return mycc.precond_diag(x, eris)
-        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop)
+        M = spla.LinearOperator((x0.shape[-1], x0.shape[-1]), matvec=mop,
+                                dtype=x0.dtype)
     else:
         M = None
 
     if mycc.method == 'krylov':
         inner_m = mycc.inner_m
         outer_k = mycc.outer_k
+        # inner_rtol is lgmres' rtol: scipy >= 1.12 (tol was removed in 1.14)
         res = opt.root(f_res, x0, method='krylov',
                        options={'fatol': tolnormt, 'tol_norm': safe_max_abs,
                                 'disp': True, 'maxiter': max_cycle // inner_m,
                                 'line_search': 'wolfe',
                                 'jac_options': {'rdiff': 1e-6, 'inner_maxiter': 100,
-                                                'inner_inner_m': inner_m, 'inner_tol': tolnormt * 0.5,
+                                                'inner_inner_m': inner_m, 'inner_rtol': tolnormt * 0.5,
                                                 'outer_k': outer_k, 'inner_M': M}
                                })
     elif mycc.method == 'df-sane':

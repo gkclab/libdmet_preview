@@ -509,6 +509,99 @@ def test_cc_e_hf():
             mycc.nocc = mol.nelectron // 2
             assert abs(solver.cisolver.e_corr - mycc.kernel()[0]) < 1e-8
 
+def test_gccsd_krylov_and_linear():
+    """
+    GHF CC solvers with scipy LinearOperator preconditioners (H4 chain,
+    STO-3G, GHF reference = RHF):
+    (1) ite='krylov' (GGCCSD_KRYLOV, Newton-Krylov for the T and lambda
+        equations) gives the pyscf GCCSD energy and 1-RDM, and scipy accepts
+        its inner lgmres options (scipy >= 1.16 ignores an unknown one with
+        a warning, an error here);
+    (2) linear=True, ccd=False (LGGCCSD, lgmres) gives linearized CCSD,
+        here solved with the pyscf GCISD Hamiltonian (H - E_HF):
+        (H - E_HF)_{SD,SD} t = -(H - E_HF)_{SD,0}, and the CC energy
+        functional (which differs from CCSD by 3e-3 and from H_{0,SD} t by
+        the t1 t1 term, 4e-6). This equals linearized CCSD only for a
+        canonical HF reference (f_ov = 0): GCISD also couples singles and
+        doubles through f_ov;
+    (3) lgccsd.LGCCSD (lgmres, finv and diag preconditioners) of a
+        non-canonical reference (rotated GHF MOs) gives the same energy and
+        AO 1-RDM for complex orbitals, these MOs times random phases u_p, as
+        for the real ones.
+    """
+    import warnings
+    import numpy as np
+    import scipy.linalg as la
+    import pyscf
+    from pyscf import ao2mo, scf
+    from pyscf.cc import gccsd
+    from pyscf.ci import gcisd
+    from libdmet.system.integral import Integral
+    from libdmet.solver import impurity_solver, lgccsd
+    from libdmet.utils import max_abs
+
+    mol = pyscf.M(atom='H 0 0 0; H 0 0 1.0; H 0 0 2.0; H 0 0 3.0',
+                  basis='sto3g', verbose=0)
+    myhf = mol.HF().run(conv_tol=1e-12)
+    mf = scf.addons.convert_to_ghf(myhf)
+
+    # spin-orbital Hamiltonian, basis (alpha AOs, beta AOs) as in pyscf GHF
+    nao = mol.nao_nr()
+    nso = nao * 2
+    eri = ao2mo.restore(1, myhf._eri, nao)
+    eri_so = np.zeros((nso,) * 4)
+    for s1 in (slice(0, nao), slice(nao, nso)):
+        for s2 in (slice(0, nao), slice(nao, nso)):
+            eri_so[s1, s1, s2, s2] = eri
+    hcore, ovlp = myhf.get_hcore(), myhf.get_ovlp()
+    Ham = Integral(nso, True, False, mol.energy_nuc(),
+                   {"cd": la.block_diag(hcore, hcore)[None]},
+                   {"ccdd": eri_so[None]}, ovlp=la.block_diag(ovlp, ovlp))
+    dm0 = la.block_diag(myhf.make_rdm1() * 0.5, myhf.make_rdm1() * 0.5)
+
+    mycc = gccsd.GCCSD(mf).set(conv_tol=1e-12, conv_tol_normt=1e-9).run()
+    mycc.solve_lambda()
+    solver = impurity_solver.CCSD(ghf=True, tol=1e-10, tol_normt=1e-8,
+                                  ite='krylov')
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", "Option 'inner_", UserWarning)
+        rdm1, E = solver.run(Ham, nelec=mol.nelectron, dm0=dm0)
+    assert abs(E - mycc.e_tot) < 1e-7
+    assert max_abs(rdm1 - mycc.make_rdm1(ao_repr=True)) < 1e-6
+
+    myci = gcisd.GCISD(mf)
+    eris = myci.ao2mo()
+    h = np.array([myci.contract(v, eris) for v in np.eye(myci.vector_size())]).T
+    t = np.linalg.solve(h[1:, 1:], -h[1:, 0])
+    t1, t2 = myci.cisdvec_to_amplitudes(np.hstack((0.0, t)))[1:]
+    e_lccsd = gccsd.energy(myci, t1, t2, eris)
+    solver = impurity_solver.CCSD(ghf=True, tol=1e-10, tol_normt=1e-8,
+                                  linear=True)
+    rdm1, E = solver.run(Ham, nelec=mol.nelectron, dm0=dm0, ccd=False)
+    assert abs(E - (mf.e_tot + e_lccsd)) < 1e-9
+
+    # reference without symmetry and with f_ov != 0: GHF MOs rotated by
+    # expm(k - k.T). Complex MOs C u_p give <pq||rs> -> u_p^* u_q^* u_r u_s
+    # <pq||rs>, f_pq -> u_p^* f_pq u_q (as pyscf >= 2.14 GCCSD.ao2mo does)
+    rng = np.random.default_rng(7)
+    k = rng.random((nso, nso)) * 0.1
+    mo = mf.mo_coeff @ la.expm(k - k.T)
+    u = np.exp(2j * np.pi * rng.random(nso))
+    mylcc = lgccsd.LGCCSD(mf, mo_coeff=mo).set(conv_tol_normt=1e-10)
+    eris = mylcc.ao2mo()
+    eris_c = mylcc.ao2mo()
+    eris_c.fock = u.conj()[:, None] * eris.fock * u
+    u4 = np.einsum('p,q,r,s->pqrs', u.conj(), u.conj(), u, u)
+    sl = {'o': slice(0, mol.nelectron), 'v': slice(mol.nelectron, nso)}
+    for key in ('oooo', 'ooov', 'oovv', 'ovov', 'ovvo', 'ovvv', 'vvvv'):
+        setattr(eris_c, key, getattr(eris, key) * u4[tuple(sl[c] for c in key)])
+    for precond in ('finv', 'diag'):
+        e_corr = mylcc.kernel(eris=eris, precond=precond)[0]
+        mylcc_c = lgccsd.LGCCSD(mf, mo_coeff=mo * u).set(conv_tol_normt=1e-10)
+        assert abs(mylcc_c.kernel(eris=eris_c, precond=precond)[0] - e_corr) < 1e-9
+        assert max_abs(mylcc_c.make_rdm1(ao_repr=True)
+                       - mylcc.make_rdm1(ao_repr=True)) < 1e-9
+
 def test_ao2mo_uhf():
     import numpy as np
     from pyscf import gto, ao2mo
@@ -662,6 +755,7 @@ if __name__ == "__main__":
     test_exp_val_gccsd()
     test_cc_restart()
     test_cc_e_hf()
+    test_gccsd_krylov_and_linear()
     test_exp_val_rccsd()
     test_uccsd_t()
     test_rccsd()

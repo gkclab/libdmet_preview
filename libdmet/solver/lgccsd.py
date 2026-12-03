@@ -75,9 +75,13 @@ def kernel(mycc, eris=None, t1=None, t2=None, max_cycle=50, tol=1e-8,
 
     b = mycc.make_b(eris)
     x0 = mycc.amplitudes_to_vector(t1, t2)
-    A = spla.LinearOperator((b.shape[-1], b.shape[-1]), matvec=aop)
+    # explicit dtype: no dtype probe (an extra hop for A; from scipy 1.15 an
+    # int8 vector, a casting error in precond_finv's in-place division)
+    A = spla.LinearOperator((b.shape[-1], b.shape[-1]), matvec=aop,
+                            dtype=b.dtype)
     if precond:
-        M = spla.LinearOperator((b.shape[-1], b.shape[-1]), matvec=mop)
+        M = spla.LinearOperator((b.shape[-1], b.shape[-1]), matvec=mop,
+                                dtype=b.dtype)
     else:
         M = None
 
@@ -105,7 +109,8 @@ def kernel(mycc, eris=None, t1=None, t2=None, max_cycle=50, tol=1e-8,
     else:
         raise ValueError("Unknown linear solver %s" % method)
 
-    tvec_new, info = drv(A, b, x0=x0, tol=tolnormt, atol=tolnormt,
+    # rtol= needs scipy >= 1.12 (tol was removed in 1.14)
+    tvec_new, info = drv(A, b, x0=x0, rtol=tolnormt, atol=tolnormt,
                          callback=callback, M=M, maxiter=max_cycle,
                          **args)
     conv = (info == 0)
@@ -156,9 +161,10 @@ def update_amps(cc, t1, t2, eris, hermi=True):
     tmp = tmp - tmp.transpose(0,1,3,2)
     t2new += tmp
 
-    tmp = einsum('ie,jeba->ijab', t1, np.asarray(eris.ovvv))
+    # <ab||ej> = <je||ba>^*, <mb||ij> = <ij||mb>^* (as in pyscf gccsd)
+    tmp = einsum('ie,jeba->ijab', t1, np.asarray(eris.ovvv).conj())
     t2new += (tmp - tmp.transpose(1,0,2,3))
-    tmp = einsum('ma,ijmb->ijab', t1, np.asarray(eris.ooov))
+    tmp = einsum('ma,ijmb->ijab', t1, np.asarray(eris.ooov).conj())
     t2new -= (tmp - tmp.transpose(0,1,3,2))
 
     return t1new, t2new
@@ -199,8 +205,8 @@ def precond_diag(cc, vec, eris):
 
     mo_e_o = eris.mo_energy[:nocc]
     mo_e_v = eris.mo_energy[nocc:] + cc.level_shift
-    eia = mo_e_o[:, None] - mo_e_v
-    eia -= np.einsum('iaai -> ia', eris.ovvo)
+    # out of place: eris are complex for complex orbitals (eia, eijab too)
+    eia = mo_e_o[:, None] - mo_e_v - np.einsum('iaai -> ia', eris.ovvo)
     t1 /= eia
 
     eijab = lib.direct_sum('ia,jb->ijab', eia, eia)
@@ -214,9 +220,10 @@ def precond_diag(cc, vec, eris):
     return cc.amplitudes_to_vector(t1, t2)
 
 def make_b(cc, eris):
+    # minus the source terms f_ai = f_ia^*, <ab||ij> = <ij||ab>^*
     nocc = cc.nocc
-    t1 = -eris.fock[:nocc, nocc:]
-    t2 = -np.asarray(eris.oovv)
+    t1 = -eris.fock[:nocc, nocc:].conj()
+    t2 = -np.asarray(eris.oovv).conj()
     return cc.amplitudes_to_vector(t1, t2)
 
 def energy(cc, t1, t2, eris):
@@ -270,11 +277,12 @@ class LGCCSD(gccsd.GCCSD):
         from pyscf.cc import gccsd_rdm
         if t1 is None: t1 = self.t1
         if t2 is None: t2 = self.t2
-        doo = -einsum('ia, ja -> ij', t1, t1) - \
-               0.5 * einsum('kiab, kjab -> ij', t2, t2)
-        dvv =  einsum('ia, ib -> ab', t1, t1) + \
-               0.5 * einsum('ijac, ijbc -> ab', t2, t2)
-        dov = np.array(t1)
+        # leading terms of pyscf gccsd_rdm._gamma1_intermediates with l = t^*
+        doo = -einsum('ia, ja -> ij', t1.conj(), t1) - \
+               0.5 * einsum('kiab, kjab -> ij', t2.conj(), t2)
+        dvv =  einsum('ia, ib -> ab', t1, t1.conj()) + \
+               0.5 * einsum('ijac, ijbc -> ab', t2, t2.conj())
+        dov = np.array(t1).conj()
         dvo = dov.conj().T
         d1 = [doo, dov, dvo, dvv]
         return gccsd_rdm._make_rdm1(self, d1, with_frozen=True, ao_repr=ao_repr)
