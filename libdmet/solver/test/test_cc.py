@@ -471,14 +471,16 @@ def test_cc_e_hf():
     reference (mo_coeff, mo_occ) for the full Hamiltonian (pyscf RHF):
     (1) scaled-exchange (alpha = 0.5) reference of HF, whose SCF e_tot is the
         alpha-scaled energy;
-    (2) smeared (beta = 5) reference of an H4 chain from the default newton
-        SCF: newton has no orbital rotation when every occupation is
-        fractional, so it stops at the initial guess, and its final
-        canonicalization leaves the SCF e_tot stale;
+    (2) smeared (beta = 5) reference of an H4 chain: fractional mo_occ, while
+        CC uses the Fock matrix of this smeared density with the integer
+        (aufbau) nocc, i.e. E_corr is that of pyscf CCSD on the smeared
+        mo_coeff and mo_occ with nocc = nelec // 2 (the default scf_newton is
+        not used with smearing, so the SCF is the converged DIIS one);
     (3) custom occupations (mo_occ_custom) of the H4 reference.
     """
     import numpy as np
     import pyscf
+    from pyscf import cc
     from libdmet.system.integral import Integral
     from libdmet.solver import impurity_solver
 
@@ -500,6 +502,12 @@ def test_cc_e_hf():
         assert mf.converged
         e_hf = myhf.energy_tot(dm=mf.make_rdm1(mf.mo_coeff, mf.mo_occ))
         assert abs(E - (e_hf + solver.cisolver.e_corr)) < 1e-8
+        if beta < np.inf:
+            # pyscf builds the Fock matrix from mo_occ (here fractional)
+            mycc = cc.CCSD(myhf, mo_coeff=mf.mo_coeff, mo_occ=mf.mo_occ)
+            mycc.conv_tol = 1e-10
+            mycc.nocc = mol.nelectron // 2
+            assert abs(solver.cisolver.e_corr - mycc.kernel()[0]) < 1e-8
 
 def test_ao2mo_uhf():
     import numpy as np

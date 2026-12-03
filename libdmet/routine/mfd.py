@@ -112,7 +112,8 @@ def DiagHF_scf(lattice, vcor, filling, restricted, mu0=None, beta=np.inf,
     """
     RHF and UHF diagonalization routine for lattice problem, doing self-consistency.
     Passing a dm0 in kwargs for initial guess.
-    Using newton if newton_ah == True.
+    Using newton if newton_ah == True and beta == inf (DIIS is used with smearing).
+    With beta < inf and fix_mu == True, occupations are f(mu0) at fixed mu0.
 
     See HF for more details.
     """
@@ -196,9 +197,10 @@ def DiagHF_scf(lattice, vcor, filling, restricted, mu0=None, beta=np.inf,
     fix_mu = kwargs.get("fix_mu", False)
     if beta < np.inf:
         if fix_mu:
+            # occupations f(mu0) at fixed mu0 (per spin if mu0 is a pair)
             assert mu0 is not None
-            kmf = pbc.scf.addons.smearing_(kmf, sigma=1.0/beta, method='fermi',
-                                           mu0=mu0, fit_spin=fit_spin)
+            kmf = smearing_(kmf, sigma=1.0/beta, method='fermi', mu0=mu0,
+                            fit_spin=fit_spin, fix_mu=True)
         else:
             # ZHC NOTE smearing_ here is able to treat tuple of mu.
             kmf = smearing_(kmf, sigma=1.0/beta, method='fermi', fit_spin=fit_spin)
@@ -207,7 +209,18 @@ def DiagHF_scf(lattice, vcor, filling, restricted, mu0=None, beta=np.inf,
     # initial guess and run
     # ***********************
     if kwargs.get("newton_ah", False):
-        kmf = kmf.newton()
+        if beta < np.inf:
+            # pyscf's k-point newton keeps mo_occ of the initial guess fixed
+            # and its rotation masks assume integer occupations. Besides,
+            # libdmet's smearing_ hooks are bound to the pre-newton kmf: the
+            # SOSCF object kept stale mu = 0, e_free = None and entropy = None,
+            # and the smearing get_grad (all orbital pairs) differs in length
+            # from newton's occ-vir gradient (ValueError). So newton is not
+            # used for any beta < inf, including large beta.
+            log.warn("newton (SOSCF) is not used with smearing (beta = %s): "
+                     "the SCF uses DIIS", beta)
+        else:
+            kmf = kmf.newton()
     if "verbose" in kwargs:
         kmf.verbose = kwargs["verbose"]
     if "conv_tol" in kwargs:
@@ -645,7 +658,7 @@ def DiagGHF_scf(lattice, vcor, filling, restricted, mu, mu0=None, beta=np.inf,
     """
     GHF diagonalization routine for lattice problem, doing self-consistency.
     Passing a dm0 in kwargs for initial guess.
-    Using newton if newton_ah == True.
+    newton_ah == True is not supported (pyscf has no newton solver for KGHF).
 
     Note:
         filling is quasiparticle filling. should be 0.5 for most cases.
@@ -715,7 +728,8 @@ def DiagGHF_scf(lattice, vcor, filling, restricted, mu, mu0=None, beta=np.inf,
     # initial guess and run
     # ***********************
     if kwargs.get("newton_ah", False):
-        kmf = kmf.newton()
+        raise NotImplementedError("newton_ah=True: pyscf has no second-order "
+                                  "(newton) solver for KGHF.")
     if "verbose" in kwargs:
         kmf.verbose = kwargs["verbose"]
     if "conv_tol" in kwargs:

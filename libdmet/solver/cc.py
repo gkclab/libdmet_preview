@@ -700,8 +700,7 @@ class CCSD(object):
         # E_HF of the CC reference (mo_coeff, mo_occ) with alpha = 1. CC takes
         # e_hf from mf.e_tot (pyscf >= 2.8 if mf is converged and mo_coeff is
         # unchanged; Krylov, RK-ITE and linear GCCSD always), which is stale
-        # after the changes above or after the final canonicalization of
-        # newton with fractional occupations.
+        # after the changes above.
         self.scfsolver.mf.e_tot = self.scfsolver.mf.energy_tot()
 
         log.debug(2, "CC solver: mean-field rdm1: \n%s",

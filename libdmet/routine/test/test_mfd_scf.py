@@ -110,6 +110,129 @@ def test_1d_hubbard_KRHF():
     log.result("\n1D Hubbard E per site: %s \n", (ires["E"] / natm))
     assert max_abs(ires["E"] / natm - -0.294427190999916) < 1e-8
 
+def test_1d_hubbard_smearing_fix_mu():
+    """
+    1D Hubbard KRHF and KUHF with Fermi smearing at fixed mu0 (fix_mu=True):
+    occupations are f(mu0) of the SCF orbital energies (mu0 per spin for
+    spin-resolved filling), nelec is not fitted.
+    KRHF is compared with pyscf smearing_ at fixed mu0.
+    """
+    from pyscf import pbc
+    from libdmet.utils import logger as log
+    from libdmet.utils.misc import max_abs
+    from libdmet.dmet import Hubbard as dmet
+    log.verbose = "DEBUG2"
+
+    LatSize = [8]
+    ImpSize = [2]
+    U = 4.0
+    beta = 10.0
+    Lat = dmet.ChainLattice(*(LatSize+ImpSize))
+    nao = Lat.nscsites
+    nkpts = Lat.nkpts
+    Lat.setHam(dmet.Ham(Lat, U), use_hcore_as_emb_ham=True)
+
+    # KRHF, the target filling 0.5 (2 electrons per cell) is not fitted.
+    mu0 = 0.8
+    vcor = dmet.PMInitGuess(ImpSize, U, 0.5)
+    vcor.assign(vcor.get() * 0.0)
+    rho, mu, ires = dmet.HartreeFock(Lat, vcor, 0.5, mu0=mu0, beta=beta,
+                                     ires=True, scf=True, fix_mu=True,
+                                     conv_tol=1e-10, max_cycle=100)
+    kmf = Lat.kmf_lo
+    assert kmf.converged
+    assert mu == mu0 and kmf.mu == mu0
+    occ_ref = 2.0 / (np.exp(beta * (np.asarray(kmf.mo_energy) - mu0)) + 1.0)
+    assert max_abs(np.asarray(kmf.mo_occ) - occ_ref) < 1e-12
+    assert abs(np.sum(kmf.mo_occ) / nkpts - 2.0) > 0.1
+
+    kmf_ref = pbc.scf.KRHF(Lat.cell, Lat.kpts, exxdiv=None)
+    kmf_ref.get_hcore = kmf.get_hcore
+    kmf_ref.get_ovlp = kmf.get_ovlp
+    kmf_ref.get_jk = kmf.get_jk
+    kmf_ref.energy_nuc = kmf.energy_nuc
+    kmf_ref = pbc.scf.addons.smearing_(kmf_ref, sigma=1.0/beta, method='fermi',
+                                       mu0=mu0)
+    kmf_ref.conv_tol = 1e-10
+    kmf_ref.max_cycle = 100
+    kmf_ref.kernel(dm0=kmf_ref.get_init_guess(key='1e'))
+    assert kmf_ref.converged
+    assert abs(kmf_ref.e_tot - kmf.e_tot) < 1e-8
+    assert abs(kmf_ref.e_free - kmf.e_free) < 1e-8
+    assert max_abs(np.asarray(kmf_ref.mo_occ) - np.asarray(kmf.mo_occ)) < 1e-6
+
+    # KUHF, spin-resolved filling with mu0 per spin.
+    mu0 = [2.4, 1.2]
+    vcor = dmet.AFInitGuess(ImpSize, U, 0.5)
+    vcor.assign(vcor.get() * 0.0)
+    dm0 = np.zeros((2, nkpts, nao, nao))
+    dm0[0, :, 0, 0] = dm0[1, :, 1, 1] = 0.9
+    dm0[0, :, 1, 1] = dm0[1, :, 0, 0] = 0.1
+    rho, mu, ires = dmet.HartreeFock(Lat, vcor, (0.625, 0.375), mu0=mu0,
+                                     beta=beta, ires=True, scf=True,
+                                     fix_mu=True, dm0=dm0, conv_tol=1e-10)
+    kmf = Lat.kmf_lo
+    assert kmf.converged
+    assert max_abs(mu - mu0) == 0 and max_abs(kmf.mu - mu0) == 0
+    mo_energy = np.asarray(kmf.mo_energy)
+    occ_ref = 1.0 / (np.exp(beta * (mo_energy - np.reshape(mu0, (2, 1, 1))))
+                     + 1.0)
+    assert max_abs(np.asarray(kmf.mo_occ) - occ_ref) < 1e-12
+
+def test_1d_hubbard_smearing_newton():
+    """
+    1D Hubbard KRHF and KUHF with Fermi smearing: newton_ah=True is not used
+    at any beta < inf (pyscf's k-point newton keeps the occupations of the
+    initial guess; it raised ValueError for KRHF at beta = 10 and 1000), the
+    result equals the DIIS one. Without smearing (beta = inf, KRHF and KUHF)
+    newton is used and gives the DIIS result.
+    """
+    from pyscf.soscf.newton_ah import _CIAH_SOSCF
+    from libdmet.utils import logger as log
+    from libdmet.utils.misc import max_abs
+    from libdmet.dmet import Hubbard as dmet
+    log.verbose = "DEBUG2"
+
+    LatSize = [8]
+    ImpSize = [2]
+    U = 4.0
+    Lat = dmet.ChainLattice(*(LatSize+ImpSize))
+    nao = Lat.nscsites
+    nkpts = Lat.nkpts
+    Lat.setHam(dmet.Ham(Lat, U), use_hcore_as_emb_ham=True)
+    vcor_r = dmet.PMInitGuess(ImpSize, U, 0.5)
+    vcor_r.assign(vcor_r.get() * 0.0)
+    vcor_u = dmet.AFInitGuess(ImpSize, U, 0.5)
+    vcor_u.assign(vcor_u.get() * 0.0)
+
+    # KRHF from the 1e guess (a degenerate pair at the Fermi level has
+    # occupations 1, 1 at any finite beta; at beta = inf KRHF uses a gapped
+    # 6-site chain instead); KUHF from an AFM guess whose smeared
+    # occupations differ from the converged ones
+    Lat6 = dmet.ChainLattice(6, 2)
+    Lat6.setHam(dmet.Ham(Lat6, U), use_hcore_as_emb_ham=True)
+    dm0 = np.zeros((2, nkpts, nao, nao))
+    dm0[0, :, 0, 0] = dm0[1, :, 1, 1] = 0.7
+    dm0[0, :, 1, 1] = dm0[1, :, 0, 0] = 0.3
+    for lat, vcor, beta, dm in ((Lat, vcor_r, 10.0, None),
+                                (Lat, vcor_r, 1000.0, None),
+                                (Lat6, vcor_r, np.inf, None),
+                                (Lat, vcor_u, 50.0, dm0),
+                                (Lat, vcor_u, np.inf, dm0)):
+        res = []
+        for newton_ah in [False, True]:
+            rho, mu, ires = dmet.HartreeFock(lat, vcor, 0.5, mu0=None,
+                                             beta=beta, ires=True, scf=True,
+                                             dm0=dm, newton_ah=newton_ah,
+                                             conv_tol=1e-10)
+            assert lat.kmf_lo.converged
+            # newton only without smearing
+            assert (isinstance(lat.kmf_lo, _CIAH_SOSCF)
+                    == (newton_ah and beta == np.inf))
+            res.append((ires["E"], rho))
+        assert abs(res[1][0] - res[0][0]) < 1e-8
+        assert max_abs(res[1][1] - res[0][1]) < 1e-6
+
 def test_2d_hubbard_KUHF_gamma():
     """
     2D Hubbard KUHF, Gamma point.
@@ -1099,6 +1222,8 @@ if __name__ == "__main__":
     test_3band_nearest_Vpd()
     test_assignocc(beta=np.inf)
     test_1d_hubbard_KRHF()
+    test_1d_hubbard_smearing_fix_mu()
+    test_1d_hubbard_smearing_newton()
     test_2d_hubbard_KUHF_gamma()
     test_2d_hubbard_KUHF()
     test_2d_hubbard_KGHF()

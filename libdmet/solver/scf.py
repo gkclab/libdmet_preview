@@ -991,6 +991,26 @@ class SCF(object):
         if self.bogoliubov:
             self.mol.nelectron = self.integral.norb * 2
 
+    def _use_newton(self, beta):
+        """
+        Whether HF, GHF and GGHF use newton (SOSCF): never with smearing
+        (any beta < inf). pyscf newton keeps the mo_occ of the initial guess
+        fixed and its orbital-rotation masks assume integer occupations
+        (occupied vs empty orbitals), so it does not optimize smeared
+        occupations: e.g. with all occupations fractional it stops at the
+        initial guess for RHF and GHF and raises TypeError for UHF, and at
+        large beta it can raise ValueError (GGHF). pyscf >= 2.13 refuses
+        smearing of a newton object (pyscf/scf/smearing.py) and >= 2.15
+        newton of a smeared one.
+        """
+        if self.newton_ah and beta < np.inf:
+            if not self.no_kernel:
+                log.warn("newton (SOSCF) is not used with smearing "
+                         "(beta = %s): the SCF uses DIIS (Roothaan "
+                         "iterations if do_diis=False)", beta)
+            return False
+        return self.newton_ah
+
     def HF(self, DiisDim=12, MaxIter=50, InitGuess=None, tol=1e-10, Mu=None,
            do_diis=True, alpha=None, beta=np.inf, fit_spin=True):
         """
@@ -1029,7 +1049,7 @@ class SCF(object):
             if not do_diis:
                 self.mf.diis = None
 
-            if self.newton_ah:
+            if self._use_newton(beta):
                 self.mf = self.mf.newton()
 
             if beta < np.inf:
@@ -1060,7 +1080,7 @@ class SCF(object):
             if not do_diis:
                 self.mf.diis = None
 
-            if self.newton_ah: # RHF w/ newton
+            if self._use_newton(beta): # RHF w/ newton
                 self.mf = self.mf.newton()
 
             if beta < np.inf:
@@ -1175,7 +1195,7 @@ class SCF(object):
         if not do_diis:
             self.mf.diis = None
 
-        if self.newton_ah:
+        if self._use_newton(beta):
             self.mf = self.mf.newton()
 
         if beta < np.inf:
@@ -1253,7 +1273,7 @@ class SCF(object):
         if not do_diis:
             self.mf.diis = None
 
-        if self.newton_ah:
+        if self._use_newton(beta):
             self.mf = self.mf.newton()
 
         if beta < np.inf:

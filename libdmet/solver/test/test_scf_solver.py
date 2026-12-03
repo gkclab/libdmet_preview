@@ -674,7 +674,90 @@ def test_mp2_smearing():
     print("UMP2 E_corr (smearing)", e_u, "diff to ref", abs(e_u - e_ref))
     assert abs(e_u - e_ref) < 1e-7
 
+def test_hf_smearing_newton():
+    """
+    Smeared RHF, UHF and GGHF (SCFSolver) with scf_newton=True give the
+    converged SCF of scf_newton=False (DIIS) and of pyscf's own Fermi
+    smearing: pyscf newton keeps the occupations of the initial guess and
+    does not optimize fractionally occupied orbitals (it stopped at the
+    initial guess, raised TypeError for UHF, and ValueError for GGHF at large
+    beta), so it is not used with smearing at any beta < inf. Without
+    smearing (beta = inf) newton is used. The same holds for scf.SCF.GHF.
+    """
+    import numpy as np
+    from scipy.linalg import block_diag
+    from pyscf import gto, ao2mo
+    from pyscf.soscf import newton_ah
+    from libdmet.system import integral
+    from libdmet.solver import scf, scf_solver
+    from libdmet.utils.misc import tile_eri
+
+    mol = gto.M(atom='H 0 0 0; H 0 0 1.6; H 0 0 3.2; H 0 0 4.8', basis='sto3g',
+                verbose=0)
+    mf = mol.RHF().run(conv_tol=1e-12)
+    nao = mol.nao_nr()
+    h1, ovlp, H0 = mf.get_hcore(), mf.get_ovlp(), mf.energy_nuc()
+    eri = ao2mo.restore(4, mf._eri, nao)
+    dm0 = mf.make_rdm1()
+
+    # E(T) (internal energy, mu fitted to nelec) at beta = 5 from pyscf's own
+    # Fermi smearing of this molecule, scf.addons.smearing_(mol.RHF(),
+    # sigma=0.2, method='fermi'), converged to |g| < 1e-12 (pyscf 2.6.2 to
+    # 2.15 agree to 1e-12). At beta = 1000 the occupations are integer: E is
+    # the zero-T RHF energy.
+    e_ref = {5.0: -1.300740487529, 1000.0: mf.e_tot, np.inf: mf.e_tot}
+
+    Ham_r = integral.Integral(nao, True, False, H0, {"cd": h1[None]},
+                              {"ccdd": eri[None]}, ovlp=ovlp)
+    Ham_u = integral.Integral(nao, False, False, H0, {"cd": np.array((h1, h1))},
+                              {"ccdd": np.array((eri,) * 3)}, ovlp=ovlp)
+    Ham_g = integral.Integral(2 * nao, True, False, H0,
+                              {"cd": block_diag(h1, h1)[None]},
+                              {"ccdd": tile_eri(eri, eri, eri)[None]},
+                              ovlp=block_diag(ovlp, ovlp))
+    cases = []
+    for beta in (5.0, np.inf):
+        cases += [(beta, dict(restricted=True), dm0, Ham_r),
+                  (beta, dict(restricted=False), np.array((dm0, dm0)) * 0.5,
+                   Ham_u),
+                  (beta, dict(ghf=True), block_diag(dm0, dm0) * 0.5, Ham_g)]
+    # large beta from the default guess
+    cases.append((1000.0, dict(ghf=True), None, Ham_g))
+    for beta, kwargs, dm, Ham in cases:
+        res = []
+        for scf_newton in (True, False):
+            solver = scf_solver.SCFSolver(beta=beta, tol=1e-10,
+                                          scf_newton=scf_newton, **kwargs)
+            rdm1, E = solver.run(Ham, nelec=mol.nelectron, dm0=dm)
+            assert solver.scfsolver.mf.converged
+            # newton only without smearing
+            assert (isinstance(solver.scfsolver.mf, newton_ah._CIAH_SOSCF)
+                    == (scf_newton and beta == np.inf))
+            res.append((E, rdm1))
+        (E_newton, rdm1_newton), (E_diis, rdm1_diis) = res
+        print(kwargs, "beta", beta, "E (newton)", E_newton, "diff to ref",
+              abs(E_newton - e_ref[beta]))
+        assert abs(E_newton - e_ref[beta]) < 1e-8
+        assert abs(E_newton - E_diis) < 1e-10
+        assert np.abs(rdm1_newton - rdm1_diis).max() < 1e-8
+
+    # scf.SCF, shared by all solvers: GHF (Mu = 0) with newton_ah=True
+    Ham = integral.Integral(nao, False, False, H0,
+                            {"cd": np.array((h1, h1, np.zeros_like(h1)))},
+                            {"ccdd": np.array((eri,) * 3)}, ovlp=ovlp)
+    for beta in (5.0, np.inf):
+        myscf = scf.SCF(newton_ah=True)
+        myscf.set_system(mol.nelectron, 0, False, False)
+        myscf.set_integral(Ham)
+        E = myscf.GHF(Mu=0.0, tol=1e-10, beta=beta,
+                      InitGuess=block_diag(dm0, dm0) * 0.5)[0]
+        assert myscf.mf.converged
+        assert abs(E - e_ref[beta]) < 1e-8
+        # newton only without smearing
+        assert isinstance(myscf.mf, newton_ah._CIAH_SOSCF) == (beta == np.inf)
+
 if __name__ == "__main__":
+    test_hf_smearing_newton()
     test_mp2_smearing()
     test_mp2_unconverged()
     test_gmp2_smearing()
