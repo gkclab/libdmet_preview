@@ -139,6 +139,18 @@ class GCCSD(MPISolver, cc.CCSD):
                  approx_l=False, alpha=None, beta=np.inf,
                  tcc=False, ite=False, ovlp_tol=0.9,
                  ao_repr=True, fcc_name='fcc', remove_h2=False):
+        # methods of cc.CCSD that mpicc_main does not implement (it runs GHF
+        # and mpi4pyscf GGCCSD / GGCCD)
+        if not ghf:
+            raise NotImplementedError("mpicc.GCCSD: ghf=False (RHF / UHF CC)")
+        if linear:
+            raise NotImplementedError("mpicc.GCCSD: linear=True (linearized "
+                                      "CC)")
+        if tcc:
+            raise NotImplementedError("mpicc.GCCSD: tcc=True (tailored CC)")
+        if ite:
+            raise NotImplementedError("mpicc.GCCSD: ite=%s (imaginary-time / "
+                                      "Krylov CC)" % ite)
 
         cc.CCSD.__init__(self, restricted=restricted, Sz=Sz, bcs=bcs,
                          ghf=ghf, tol=tol, tol_normt=tol_normt,
@@ -194,11 +206,26 @@ class GCCSD(MPISolver, cc.CCSD):
 
     def run(self, Ham=None, nelec=None,
             guess=None,    restart=False,
-            dump_tl=False, fcc_name="fcc", calc_rdm2=False,
+            dump_tl=False, fcc_name="fcc", calc_rdm2=False, Mu=None,
             **kwargs):
         """
         Main kernel function of the solver.
         """
+        # run-time options of cc.CCSD.run that mpicc_main does not implement:
+        # CCD chosen per call (truthiness, as in cc.CCSD.run; mpicc_main runs
+        # the ccd set at construction), CCSD(T) and the chemical potential Mu
+        # of GGHF
+        if bool(kwargs.get("ccd", self.ccd)) != bool(self.ccd):
+            raise NotImplementedError("mpicc.GCCSD.run: ccd=%s differs from "
+                                      "ccd=%s set at construction"
+                                      % (kwargs["ccd"], self.ccd))
+        if kwargs.get("ccsdt", False):
+            raise NotImplementedError("mpicc.GCCSD.run: ccsdt=%s (CCSD(T))"
+                                      % kwargs["ccsdt"])
+        if Mu is not None:
+            raise NotImplementedError("mpicc.GCCSD.run: Mu=%s (chemical "
+                                      "potential)" % Mu)
+
         # ZHC NOTE: self.env_slurm is set to False
         # ZHC TODO: implement BCC
         is_bcc = kwargs.get("bcc", False)
@@ -234,14 +261,13 @@ class GCCSD(MPISolver, cc.CCSD):
         self._nelec = nelec_a + nelec_b
         self._spin  = self.Sz
 
-        # customized mo_coeff
-        if "mo_energy_custom" in kwargs:
-            self._mo_energy_custom = kwargs["mo_energy_custom"]
-        if "mo_occ_custom" in kwargs:
-            self._mo_occ_custom = kwargs["mo_occ_custom"]
-        if "mo_coeff_custom" in kwargs:
+        # customized reference of this call (None: the SCF one), as in
+        # cc.CCSD.run
+        self._mo_energy_custom = kwargs.get("mo_energy_custom", None)
+        self._mo_occ_custom = kwargs.get("mo_occ_custom", None)
+        self._mo_coeff_custom = kwargs.get("mo_coeff_custom", None)
+        if self._mo_coeff_custom is not None:
             log.info("Use customized MO as reference.")
-            self._mo_coeff_custom = kwargs["mo_coeff_custom"]
 
         start_path = self.tmp_dir
         inp_file_name = "%s.inp.%03d" %(self.name, self.count)
@@ -362,7 +388,27 @@ class MPIGCCDAsFCISolver(GCCSD):
                  conv_tol_normt=1e-5, diis_space=8, max_memory=120000,
                  restart=False, verbose=4, fname='mcscf', fcivec="fcc",
                  approx_l=False, fix_fcivec=False, nproc=1, nthread=1, nnode=1,
-                 frozen=0, fcc_name='fcc', remove_h2=False, **kwargs):
+                 frozen=0, fcc_name='fcc', remove_h2=False, restricted=True,
+                 alpha=None, Mu=None, linear=False):
+        # methods of cc.CCDAsFCISolver that mpicc_main does not implement (it
+        # runs GCCD of the fixed determinant of the MO integrals); restricted
+        # is not used: it is accepted so that SCFSolver's UHF OO-CCD call
+        # (ghf=False) gets this NotImplementedError, not a TypeError
+        if not ghf:
+            raise NotImplementedError("MPIGCCDAsFCISolver: ghf=False (UHF "
+                                      "OO-CCD)")
+        if linear:
+            raise NotImplementedError("MPIGCCDAsFCISolver: linear=True "
+                                      "(linearized CCD)")
+        if fix_fcivec:
+            raise NotImplementedError("MPIGCCDAsFCISolver: fix_fcivec=True "
+                                      "(amplitudes kept fixed on restart)")
+        if alpha is not None:
+            raise NotImplementedError("MPIGCCDAsFCISolver: alpha=%s (scaled "
+                                      "exchange)" % alpha)
+        if Mu is not None:
+            raise NotImplementedError("MPIGCCDAsFCISolver: Mu=%s (chemical "
+                                      "potential)" % Mu)
         self.mycc = None
         self.ghf = ghf
         self.level_shift = level_shift
@@ -377,12 +423,17 @@ class MPIGCCDAsFCISolver(GCCSD):
         self.ao_repr = False
         self.approx_l = approx_l
         self.frozen = frozen
+        # read by _cc_inp: the reference is the fixed determinant of the
+        # given MO integrals (no SCF, no scaled exchange, no smearing)
+        self.alpha = None
+        self.beta = np.inf
+        self._mo_energy_custom = self._mo_occ_custom = None
+        self._mo_coeff_custom = None
 
         self.restart = restart
         self.fname = fname
         self.fcivec = fcivec
         self.fcc_name = fcc_name
-        self.fix_fcivec = fix_fcivec
 
         self.nnode = nnode
         self.nproc = nproc

@@ -2373,6 +2373,39 @@ def test_kukspu():
     Lat.analyze(mf)
     assert abs(mf_r.e_tot - mf.e_tot) < 1e-7
 
+    # newton (and pyscf >= 2.4 smearing_) returns an instance of a subclass of
+    # the DFT+U class, for which super(ks.__class__, ks).get_veff recursed
+    import copy
+    from pyscf.pbc.scf.addons import smearing_
+    for m in (mf, mf_r):
+        dm = m.make_rdm1()
+        veff = m.get_veff(dm=dm)
+        for m_sub in (m.newton(), smearing_(copy.copy(m), sigma=0.01)):
+            assert abs(m_sub.get_veff(dm=dm) - veff).max() < 1e-10
+
+    # J + V_xc of the k-point symmetry adapted DFT+U (krks_ksymm, kuks_ksymm;
+    # pyscf >= 2.1): veff at the IBZ equals the full BZ veff at ibz2bz
+    try:
+        from pyscf.pbc.dft import krks_ksymm
+    except ImportError:
+        krks_ksymm = None
+    if krks_ksymm is not None:
+        cell_s = cell.copy()
+        cell_s.space_group_symmetry = True
+        cell_s.build()
+        kpts_s = cell_s.make_kpts(kmesh, wrap_around=True,
+                                  space_group_symmetry=True,
+                                  time_reversal_symmetry=True)
+        for KSpU in (pbc_hp.KRKSpU, pbc_hp.KUKSpU):
+            m_s = KSpU(cell_s, kpts_s, U_idx=U_idx, U_val=U_val)
+            m = KSpU(cell_s, kpts_s.kpts, U_idx=U_idx, U_val=U_val)
+            dm_ibz = np.asarray(m_s.get_init_guess())
+            if dm_ibz.ndim == 4:
+                dm_ibz[1] *= 0.9 # spin polarized
+            veff = m.get_veff(dm=kpts_s.transform_dm(dm_ibz))
+            veff_ibz = m_s.get_veff(dm=dm_ibz)
+            assert abs(veff_ibz - veff[..., kpts_s.ibz2bz, :, :]).max() < 1e-10
+
     # with kpoints symmetry
     try:
         cell.space_group_symmetry=True
@@ -2479,7 +2512,215 @@ def test_ksymm():
     except TypeError:
         pass
 
+def test_ksymm_fresh():
+    """
+    kmf_symm_ on an SCF object without orbitals: kernel() starts from
+    get_init_guess (called with s1e since PySCF 2.6). Same energy as KRHF
+    without k-point symmetry.
+    """
+    import numpy as np
+    from pyscf.pbc import gto, scf
+    from libdmet.routine import pbc_helper as pbc_hp
+
+    cell = gto.Cell()
+    cell.a = np.diag([6.0, 6.0, 3.0])
+    cell.atom = 'H 3.0 3.0 0.75; H 3.0 3.0 2.25'
+    cell.basis = 'sto3g'
+    cell.space_group_symmetry = True
+    # small mesh for speed; odd nz: with nz = 10 or 12, KRHF without symmetry
+    # on pyscf 2.6 differs from the symmetric run by 2e-7 to 1e-6 (not >= 2.13)
+    cell.mesh = [21, 21, 11]
+    cell.verbose = 0
+    cell.build(unit='Angstrom')
+    kmesh = [1, 1, 3]
+
+    kmf = scf.KRHF(cell, cell.make_kpts(kmesh), exxdiv=None)
+    kmf.conv_tol = 1e-11
+    e_ref = kmf.kernel()
+
+    kpts_symm = cell.make_kpts(kmesh, space_group_symmetry=True,
+                               time_reversal_symmetry=True)
+    kmf = pbc_hp.kmf_symm_(scf.KRHF(cell, kpts_symm, exxdiv=None))
+    kmf.conv_tol = 1e-11
+    e = kmf.kernel()
+    assert abs(e - e_ref) < 1e-9
+
+def test_kgks_veff_collinear():
+    """
+    KGKS veff of a collinear (spin block-diagonal) dm equals
+    diag(veff_a, veff_b) of KUKS, for a GGA and a hybrid.
+    """
+    import numpy as np
+    from scipy.linalg import block_diag
+    from pyscf.pbc import gto, dft
+    from libdmet.routine import kgks
+
+    cell = gto.Cell()
+    cell.atom = 'H 0. 0. 0.; H 0. 0. 0.80'
+    cell.a = np.eye(3) * 3.0
+    cell.basis = 'gth-dzv'
+    cell.pseudo = 'gth-pade'
+    cell.mesh = [21, 21, 21]
+    cell.verbose = 0
+    cell.build(unit='A')
+    kpts = cell.make_kpts([2, 1, 1])
+    for xc in ('pbe', 'pbe0'):
+        kmf = dft.KUKS(cell, kpts, xc=xc)
+        dm = np.asarray(kmf.get_init_guess())
+        dm[1] *= 0.5
+        veff_u = kmf.get_veff(cell, dm)
+        nao = dm.shape[-1]
+        dm_g = np.asarray([block_diag(dm[0, k], dm[1, k]) for k in range(len(kpts))])
+        veff_g = kgks.KGKS(cell, kpts, xc=xc).get_veff(cell, dm_g)
+        assert abs(veff_g[:, :nao, :nao] - veff_u[0]).max() < 1e-10
+        assert abs(veff_g[:, nao:, nao:] - veff_u[1]).max() < 1e-10
+        assert abs(veff_g[:, :nao, nao:]).max() < 1e-10
+        assert abs(veff_g.ecoul - veff_u.ecoul) < 1e-10
+        assert abs(veff_g.exc - veff_u.exc) < 1e-10
+
+def test_get_vxc_kspu():
+    """
+    pbc_hp.get_vxc of a DFT+U object (as in Lattice.set_Ham) is V_xc of the
+    AO dm, as for the plain KS object: the C_ao_lo of DFT+U holds the U
+    projectors, it is not the basis of dm as for KRKS_LO. This holds for
+    libdmet's DFT+U and for pyscf's own, here with an explicit C_ao_lo
+    (pyscf >= 2.11 stores C_ao_lo=None for the default 'minao').
+    """
+    from pyscf.pbc import gto, dft
+    from libdmet.routine import pbc_helper as pbc_hp
+
+    cell = gto.Cell()
+    cell.a = np.diag([3.0, 3.0, 4.0])
+    cell.atom = 'H 0 0 0; H 0 0 0.74; H 1.5 1.5 2.0; H 1.5 1.5 2.74'
+    cell.basis = 'gth-szv'
+    cell.pseudo = 'gth-pade'
+    cell.mesh = [11, 11, 13]
+    cell.verbose = 0
+    cell.build(unit='A')
+    kpts = cell.make_kpts([1, 1, 2])
+    for KSpU, KSpU_pyscf, KS in ((pbc_hp.KRKSpU, dft.KRKSpU, dft.KRKS),
+                                 (pbc_hp.KUKSpU, dft.KUKSpU, dft.KUKS)):
+        mf = KS(cell, kpts, xc='pbe')
+        dm = np.asarray(mf.get_init_guess())
+        if dm.ndim == 4:
+            dm[1] *= 0.9 # spin polarized
+        vxc = pbc_hp.get_vxc(mf, dm=dm)
+        mf_u = KSpU(cell, kpts, xc='pbe', U_idx=['H 1s'], U_val=[2.0])
+        mf_u_pyscf = KSpU_pyscf(cell, kpts, xc='pbe', U_idx=['H 1s'],
+                                U_val=[2.0], C_ao_lo=mf_u.C_ao_lo)
+        for ks in (mf_u, mf_u_pyscf):
+            vxc_u = pbc_hp.get_vxc(ks, dm=dm)
+            assert abs(vxc_u - vxc).max() < 1e-10
+            assert abs(vxc_u.exc - vxc.exc) < 1e-10
+
+def test_ks_lo_dm_core():
+    """
+    KRKS_LO and KUKS_LO with a frozen core dm_core_ao, for C_ao_lo=None
+    (LO = AO) and for LOs C = S^-1/2 U (U a random unitary per k, so C is
+    not Hermitian), against plain pyscf on the AO valence density
+    dm_ao = C dm C^H at complex k-points:
+    get_vxc = C^H Vxc[dm_ao + dm_core_ao] C and exc from pyscf numint;
+    get_veff = C^H (veff_KS[dm_ao + dm_core_ao] - J[dm_core_ao]
+    + c K[dm_core_ao]) C (c: exact-exchange fraction, c/2 for the
+    spin-summed RKS dm) and ecoul = 1/2 tr(J[dm_ao] dm_ao), i.e. J, K and
+    ecoul of the valence dm (the core J and K belong to hcore). The caller's
+    dm (tagged with mo_coeff and mo_occ, as from make_rdm1) is not modified.
+    """
+    from pyscf import lib
+    from pyscf.pbc import gto, dft
+    from libdmet.basis_transform import make_basis
+    from libdmet.routine import pbc_helper as pbc_hp
+
+    cell = gto.Cell()
+    cell.a = np.diag([3.0, 3.0, 4.0])
+    cell.atom = 'H 0 0 0; H 0 0 0.74; H 1.5 1.5 2.0; H 1.5 1.5 2.74'
+    cell.basis = 'gth-szv'
+    cell.pseudo = 'gth-pade'
+    cell.mesh = [11, 11, 13]
+    cell.verbose = 0
+    cell.build(unit='A')
+    kpts = cell.make_kpts([1, 1, 3])
+    nkpts, nao = len(kpts), cell.nao_nr()
+
+    # hcore orbitals: the lowest one is the core, alpha (beta) valence
+    # electrons in the second (third) one
+    kmf = dft.KRKS(cell, kpts)
+    ovlp = np.asarray(kmf.get_ovlp())
+    mo = np.asarray(kmf.eig(kmf.get_hcore(), ovlp)[1])
+    mo = np.asarray((mo, mo))
+    occ = np.zeros((2, nkpts, nao))
+    occ[0, :, 1] = occ[1, :, 2] = 1.0
+    occ_core = np.zeros((2, nkpts, nao))
+    occ_core[:, :, 0] = 1.0
+    dm_u = np.einsum('skpi,ski,skqi->skpq', mo, occ, mo.conj())
+    dm_core_u = np.einsum('skpi,ski,skqi->skpq', mo, occ_core, mo.conj())
+    vj = kmf.get_j(cell, dm_u.sum(0))
+    vj_core = kmf.get_j(cell, dm_core_u.sum(0))
+    ecoul = 0.5 * np.einsum('kij,kji->', dm_u.sum(0), vj).real / nkpts
+    # LOs C = S^-1/2 U with a fixed random unitary U per k: C is not
+    # Hermitian, so transforms with C and C^H on the wrong side are seen;
+    # C^-1 = U^H S^1/2 and dm_lo = C^-1 dm_ao C^-H
+    rng = np.random.default_rng(3)
+    U = np.asarray([la.qr(rng.standard_normal((nao, nao)) +
+                          1j * rng.standard_normal((nao, nao)))[0]
+                    for k in range(nkpts)])
+    s_half = np.asarray([la.sqrtm(s) for s in ovlp])
+    C_ao_lo = np.linalg.inv(s_half) @ U
+    C_inv = U.conj().transpose(0, 2, 1) @ s_half
+
+    # fac * K is the exchange of dm: 1/2 K for the spin-summed RKS dm
+    for KS_LO, KS, fac, mo_coeff, mo_occ, dm_ao, dm_core in (
+            (pbc_hp.KRKS_LO, dft.KRKS, 0.5, mo[0], occ.sum(0), dm_u.sum(0),
+             dm_core_u.sum(0)),
+            (pbc_hp.KUKS_LO, dft.KUKS, 1.0, mo, occ, dm_u, dm_core_u)):
+        for xc in ('pbe', 'pbe0'):
+            mf_ref = KS(cell, kpts, xc=xc)
+            hyb = mf_ref._numint.rsh_and_hybrid_coeff(xc)[2]
+            mf_ref.grids.build(with_non0tab=True)
+            if dm_ao.ndim == 4:
+                nr = mf_ref._numint.nr_uks
+            else:
+                nr = mf_ref._numint.nr_rks
+            exc_ref, vxc_ref = nr(cell, mf_ref.grids, xc, dm_ao + dm_core,
+                                  hermi=1, kpts=kpts)[1:]
+            veff_ref = (mf_ref.get_veff(cell, dm_ao + dm_core) - vj_core
+                        + fac * hyb * mf_ref.get_k(cell, dm_core))
+            # the exc of get_veff includes the exact exchange of dm
+            vk = mf_ref.get_k(cell, dm_ao)
+            exc_veff_ref = exc_ref - 0.5 * fac * hyb * np.einsum(
+                '...ij,...ji->...', dm_ao, vk).sum().real / nkpts
+
+            for C in (None, C_ao_lo):
+                mf = KS_LO(cell, kpts, xc=xc, C_ao_lo=C, dm_core_ao=dm_core)
+                if C is None:
+                    dm, mo_lo, ref = dm_ao, mo_coeff, (vxc_ref, veff_ref)
+                else:
+                    dm = C_inv @ dm_ao @ C_inv.conj().transpose(0, 2, 1)
+                    mo_lo = C_inv @ mo_coeff
+                    ref = [make_basis.transform_h1_to_lo(v, C)
+                           for v in (vxc_ref, veff_ref)]
+                    # J and K in the LO basis (in practice a with_df in LOs)
+                    def get_jk(cell, dm_lo, *args):
+                        vjk = mf_ref.get_jk(cell, make_basis.transform_rdm1_to_ao(
+                            dm_lo, C), *args)
+                        return [make_basis.transform_h1_to_lo(v, C) for v in vjk]
+                    mf.get_jk = get_jk
+                    mf.get_j = lambda *args: get_jk(*args)[0]
+                dm_in = lib.tag_array(dm.copy(), mo_coeff=mo_lo, mo_occ=mo_occ)
+                vxc = pbc_hp.get_vxc(mf, dm=dm_in)
+                veff = mf.get_veff(dm=dm_in)
+                assert abs(dm_in - dm).max() == 0
+                assert abs(vxc - ref[0]).max() < 1e-10
+                assert abs(vxc.exc - exc_ref) < 1e-10
+                assert abs(veff - ref[1]).max() < 1e-10
+                assert abs(veff.ecoul - ecoul) < 1e-10
+                assert abs(veff.exc - exc_veff_ref) < 1e-10
+
 if __name__ == "__main__":
+    test_get_vxc_kspu()
+    test_ks_lo_dm_core()
+    test_kgks_veff_collinear()
+    test_ksymm_fresh()
     test_pdft_lo_xc(xc="b3lyp")
     test_ksymm()
     test_krhf_smearing()

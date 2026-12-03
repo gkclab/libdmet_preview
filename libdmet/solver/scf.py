@@ -390,15 +390,43 @@ class UIHF(scf.uhf.UHF):
             vk *= self.alpha
         return vj, vk
 
-    def eig(self, fock, s):
+    def get_veff(self, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
         """
-        Allow s has spin dimension.
+        HF potential vj[0] + vj[1] - vk, shape (2, nao, nao).
+        With spin-dependent ERIs, vj = ((J_aa, J_bb), (J_ab, J_ba)) (see _get_jk),
+        so vj[0] + vj[1] is the Coulomb potential of each spin.
+        A 2D dm is an RHF density matrix, (dm/2, dm/2), as in pyscf UHF.
+        """
+        if dm is None: dm = self.make_rdm1()
+        if isinstance(dm, np.ndarray) and dm.ndim == 2:
+            dm = np.asarray((dm * .5, dm * .5))
+        vj, vk = self.get_jk(mol, dm, hermi)
+        return vj[0] + vj[1] - vk
+
+    def check_linear_dependency(self, s, verbose=None):
+        """
+        Orthogonalizer x (x^dagger s x = 1), one per spin if s has spin dimension.
+        """
+        if s.ndim == 2:
+            return scf.uhf.UHF.check_linear_dependency(self, s, verbose)
+        return np.asarray([scf.uhf.UHF.check_linear_dependency(self, s_sp, verbose)
+                           for s_sp in s])
+
+    def eig(self, fock, s, overwrite=False, x=None):
+        """
+        Allow s and the orthogonalizer x to have spin dimension.
         """
         s = np.asarray(s)
         if s.ndim == 2:
             s = (s, s)
-        e_a, c_a = self._eigh(fock[0], s[0])
-        e_b, c_b = self._eigh(fock[1], s[1])
+        if x is None:
+            e_a, c_a = self._eigh(fock[0], s[0])
+            e_b, c_b = self._eigh(fock[1], s[1])
+        else:
+            if x.ndim == 2:
+                x = (x, x)
+            e_a, c_a = self._eigh(fock[0], s[0], x=x[0])
+            e_b, c_b = self._eigh(fock[1], s[1], x=x[1])
         return np.array((e_a, e_b)), np.array((c_a, c_b))
 
     def energy_elec(self, dm=None, h1e=None, vhf=None):
@@ -562,7 +590,6 @@ class UHFB(hf.RHF):
         self.max_cycle = MaxIter
         self.h1e = None
         self.ovlp = None
-        hf.get_grad = _UHFB_get_grad
 
     def get_veff(self, mol, dm, dm_last=0, vhf_last=0, hermi=1):
         assert self._eri is not None
@@ -641,10 +668,20 @@ class UHFB(hf.RHF):
             np.set_printoptions(threshold=1000)
         return mo_occ
 
+    def get_grad(self, mo_coeff, mo_occ, fock=None):
+        """
+        UHFB orbital gradient F_vo, without the RHF factor 2 (orbital
+        occupations are 0 or 1), i.e. the gradient of gen_g_hop_uhfb.
+        """
+        if fock is None:
+            dm1 = self.make_rdm1(mo_coeff, mo_occ)
+            fock = self.get_hcore(self.mol) + self.get_veff(self.mol, dm1)
+        return _UHFB_get_grad(mo_coeff, mo_occ, fock)
+
     def canonicalize(self, mo_coeff, mo_occ, fock=None):
         if fock is None:
             dm = self.make_rdm1(mo_coeff, mo_occ)
-            fock = self.get_hcore() + self.get_veff(mol, dm)
+            fock = self.get_hcore() + self.get_veff(self.mol, dm)
         coreidx = mo_occ == 1 # singly occupied
         viridx = mo_occ == 0
         openidx = ~(coreidx | viridx)
@@ -876,6 +913,18 @@ class GIHF(GGHF):
         vj, vk = _get_jk_ghf(dm, self._eri)
         return vj, vk
 
+def aufbau_occ(mo_occ, nocc, occ):
+    """
+    Integer MP2 reference occupation: the nocc lowest orbitals hold occ
+    electrons. mo_occ is returned unchanged if it is already integer,
+    i.e. the mean-field is not smeared.
+    """
+    if np.all((mo_occ == 0) | (mo_occ == occ)):
+        return mo_occ
+    mo_occ = np.zeros_like(mo_occ)
+    mo_occ[:nocc] = occ
+    return mo_occ
+
 # *********************************************************************
 # Main class for HF (RHF, UHF, UIHF), HFB (UHFB), GHF and MP2 (UMP2)
 # *********************************************************************
@@ -951,6 +1000,26 @@ class SCF(object):
         if self.bogoliubov:
             self.mol.nelectron = self.integral.norb * 2
 
+    def _use_newton(self, beta):
+        """
+        Whether HF, GHF and GGHF use newton (SOSCF): never with smearing
+        (any beta < inf). pyscf newton keeps the mo_occ of the initial guess
+        fixed and its orbital-rotation masks assume integer occupations
+        (occupied vs empty orbitals), so it does not optimize smeared
+        occupations: e.g. with all occupations fractional it stops at the
+        initial guess for RHF and GHF and raises TypeError for UHF, and at
+        large beta it can raise ValueError (GGHF). pyscf >= 2.13 refuses
+        smearing of a newton object (pyscf/scf/smearing.py) and >= 2.15
+        newton of a smeared one.
+        """
+        if self.newton_ah and beta < np.inf:
+            if not self.no_kernel:
+                log.warn("newton (SOSCF) is not used with smearing "
+                         "(beta = %s): the SCF uses DIIS (Roothaan "
+                         "iterations if do_diis=False)", beta)
+            return False
+        return self.newton_ah
+
     def HF(self, DiisDim=12, MaxIter=50, InitGuess=None, tol=1e-10, Mu=None,
            do_diis=True, alpha=None, beta=np.inf, fit_spin=True):
         """
@@ -989,7 +1058,7 @@ class SCF(object):
             if not do_diis:
                 self.mf.diis = None
 
-            if self.newton_ah:
+            if self._use_newton(beta):
                 self.mf = self.mf.newton()
 
             if beta < np.inf:
@@ -1020,7 +1089,7 @@ class SCF(object):
             if not do_diis:
                 self.mf.diis = None
 
-            if self.newton_ah: # RHF w/ newton
+            if self._use_newton(beta): # RHF w/ newton
                 self.mf = self.mf.newton()
 
             if beta < np.inf:
@@ -1135,7 +1204,7 @@ class SCF(object):
         if not do_diis:
             self.mf.diis = None
 
-        if self.newton_ah:
+        if self._use_newton(beta):
             self.mf = self.mf.newton()
 
         if beta < np.inf:
@@ -1213,7 +1282,7 @@ class SCF(object):
         if not do_diis:
             self.mf.diis = None
 
-        if self.newton_ah:
+        if self._use_newton(beta):
             self.mf = self.mf.newton()
 
         if beta < np.inf:
@@ -1247,16 +1316,25 @@ class SCF(object):
             log.warning("running HF first with default settings")
             self.HF()
         log.check(self.mf.converged, "Hartree-Fock calculation has not converged")
+        if mo_occ is None:
+            mo_occ = self.mf.mo_occ
+        # ZHC NOTE mf may have fractional occupations (smearing):
+        # MP2 uses the aufbau reference, pyscf derives nocc from mo_occ.
         if not self.spinRestricted:
             log.result("Unrestricted MP2 with pyscf")
+            mo_occ = np.asarray([aufbau_occ(occ, nocc, 1)
+                                 for occ, nocc in zip(mo_occ, self.mol.nelec)])
             self.mp = UIMP2(self.mf, frozen=frozen, mo_coeff=mo_coeff,
                             mo_occ=mo_occ)
+            self.mp.exclude_t1 = True # T2-only MP2 also for an unconverged reference
             E, t2 = self.mp.kernel(mo_energy=mo_energy, mo_coeff=mo_coeff)
             rdm1 = self.mp.make_rdm1(ao_repr=True)
         else:
             log.result("Restricted MP2 with pyscf")
+            mo_occ = aufbau_occ(mo_occ, self.mol.nelectron // 2, 2)
             self.mp = MP2(self.mf, frozen=frozen, mo_coeff=mo_coeff,
                           mo_occ=mo_occ)
+            self.mp.exclude_t1 = True # T2-only MP2 also for an unconverged reference
             E, t2 = self.mp.kernel(mo_energy=mo_energy, mo_coeff=mo_coeff)
             rdm1 = self.mp.make_rdm1(ao_repr=True)
             # ZHC NOTE add spin dim and scaled by 0.5
@@ -1269,22 +1347,13 @@ class SCF(object):
             self.HF()
         log.check(self.mf.converged, "Hartree-Fock calculation has not converged")
         log.result("Generalized MP2 with pyscf")
+        if mo_occ is None:
+            mo_occ = self.mf.mo_occ
+        # ZHC NOTE mf may have fractional occupations (smearing):
+        # MP2 uses the aufbau reference, pyscf derives nocc from mo_occ.
+        mo_occ = aufbau_occ(mo_occ, self.mol.nelectron, 1)
         self.mp = GGMP2(self.mf, frozen=frozen, mo_coeff=mo_coeff, mo_occ=mo_occ)
-        # ZHC NOTE set the nocc since mf may have fractional occupations.
-        if sum(self.mp.mo_occ == 0) + sum(self.mp.mo_occ == 1) != len(self.mp.mo_occ):
-            nelec = self.mol.nelectron
-            if self.mp.frozen is None:
-                nocc = nelec
-            elif isinstance(self.mp.frozen, (int, np.integer)):
-                nocc = nelec - self.mp.frozen
-            elif isinstance(self.mp.frozen[0], (int, np.integer)):
-                occ_idx = np.zeros(self.mp.mo_occ.shape, dtype=bool)
-                occ_idx[:nelec] = True
-                occ_idx[list(self.mp.frozen)] = False
-                nocc = np.count_nonzero(occ_idx)
-            else:
-                raise ValueError
-            self.mp.nocc = nocc
+        self.mp.exclude_t1 = True # T2-only MP2 also for an unconverged reference
         E, t2 = self.mp.kernel(mo_energy=mo_energy, mo_coeff=mo_coeff)
         rdm1 = self.mp.make_rdm1(ao_repr=True)
         return E, rdm1

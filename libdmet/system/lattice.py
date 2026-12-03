@@ -457,7 +457,18 @@ class Lattice(object):
                 veff = pbc_hp.get_veff(kmf, vj, vk, vxc)
             if vhf is None:
                 vhf  = pbc_hp.get_veff(kmf, vj, vk, vxc=None)
-            self.kmf_sc = self.kmf.__class__(self.bigcell.copy()).density_fit()
+            # supercell KS object for pbc_hp.get_vxc, of the KS class that
+            # get_vxc dispatches on: self.kmf.__class__ can be a subclass
+            # whose __init__ takes an SCF object (pyscf >= 2.4 smearing_,
+            # newton)
+            from libdmet.routine import kgks
+            if isinstance(self.kmf, kgks.KGKS):
+                ks_class = kgks.KGKS
+            elif isinstance(self.kmf, pdft.kuks.KUKS):
+                ks_class = pdft.kuks.KUKS
+            else:
+                ks_class = pdft.krks.KRKS
+            self.kmf_sc = ks_class(self.bigcell.copy()).density_fit()
             self.kmf_sc.xc = self.kmf.xc
             self.kmf_sc.exxdiv = self.kmf.exxdiv
             # reset nelec for prune small grids

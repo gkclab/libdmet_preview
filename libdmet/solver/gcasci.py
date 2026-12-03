@@ -521,7 +521,14 @@ To enable the solvent model for CASCI, the following code needs to be called
             raise NotImplementedError
         return eri
 
-    get_h1cas = h1e_for_cas = h1e_for_cas
+    def get_h2eff(self, mo_coeff=None):
+        '''Compute the active space two-particle Hamiltonian.
+        '''
+        return self.ao2mo(mo_coeff)
+
+    # pyscf >= 2.4 binds CASBase.get_h1eff to the spatial pyscf h1e_for_cas
+    # (it used to call self.h1e_for_cas), so get_h1eff is bound here as well
+    get_h1cas = get_h1eff = h1e_for_cas = h1e_for_cas
 
     def kernel(self, mo_coeff=None, ci0=None, verbose=None):
         '''

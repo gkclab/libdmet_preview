@@ -228,13 +228,25 @@ def test_oomp2():
     norb = mf.mo_coeff.shape[1]
     nelec = mol.nelectron
 
+    # converge orbitals and MP2 amplitudes well below the 1e-9 check: the
+    # default tolerances (1e-7) gave |E - ref| = 5.6e-10 - 8.3e-10, these 7e-12
     mc = GCASSCF(mf, norb//2, nelec)
-    mc.fcisolver = MP2AsFCISolver(ghf=True, level_shift=0.1)
+    mc.fcisolver = MP2AsFCISolver(ghf=True, level_shift=0.1, conv_tol=1e-12,
+                                  conv_tol_normt=1e-9)
     mc.internal_rotation = True
+    mc.conv_tol = 1e-10
     E = mc.kernel()[0]
+    assert mc.converged
 
     print ("diff to ROOMP2", abs(E - -100.176641888785))
     assert abs(E - -100.176641888785) < 1e-9
+
+    # mcscf chkfile written by dump_chk (default mc.chkfile = mf.chkfile)
+    from pyscf import lib
+    chk = lib.chkfile.load(mc.chkfile, 'mcscf')
+    assert abs(chk['e_cas'] - mc.e_cas) < 1e-10
+    assert chk['mo_occ'].shape == (norb,)
+    assert chk['casdm1'].shape == (norb, norb)
 
 if __name__ == "__main__":
     test_oomp2()

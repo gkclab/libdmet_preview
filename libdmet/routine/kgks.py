@@ -32,8 +32,20 @@ from pyscf.lib import logger
 from pyscf.pbc.scf import kghf
 from pyscf.pbc.dft import gen_grid
 from pyscf.pbc.dft import rks
-from pyscf.pbc.dft import multigrid
+from pyscf.pbc.dft import multigrid, numint
 from pyscf import __config__
+
+def check_numint(ks):
+    """
+    Vxc is integrated on ks.grids with KNumInt and J is added separately.
+    Multigrid is not supported for any functional: MultiGridNumInt
+    (ks._numint, PySCF >= 2.10) returns Vxc with J included, and a
+    MultiGridFFTDF with_df (PySCF < 2.10) is rejected as well, hybrids
+    included, since its multigrid Vxc paths were removed.
+    """
+    if (not isinstance(ks._numint, numint.KNumInt) or
+            isinstance(ks.with_df, getattr(multigrid, 'MultiGridFFTDF', ()))):
+        raise NotImplementedError("multigrid in %s" % type(ks).__name__)
 
 def get_veff(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
              kpts=None, kpts_band=None):
@@ -45,17 +57,10 @@ def get_veff(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if dm is None: dm = ks.make_rdm1()
     if kpts is None: kpts = ks.kpts
     t0 = (logger.process_clock(), logger.perf_counter())
+    check_numint(ks)
 
     omega, alpha, hyb = ks._numint.rsh_and_hybrid_coeff(ks.xc, spin=cell.spin)
     hybrid = abs(hyb) > 1e-10
-
-    if not hybrid and isinstance(ks.with_df, multigrid.MultiGridFFTDF):
-        n, exc, vxc = multigrid.nr_gks(ks.with_df, ks.xc, dm, hermi,
-                                       kpts, kpts_band,
-                                       with_j=True, return_j=False)
-        logger.debug(ks, 'nelec by numeric integration = %s', n)
-        t0 = logger.timer(ks, 'vxc', *t0)
-        return vxc
 
     # ndim = 3 : dm.shape = (nkpts, nso, nso)
     ground_state = (dm.ndim == 3 and kpts_band is None)
@@ -78,8 +83,8 @@ def get_veff(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if hermi == 2:  # because rho = 0
         n, exc, vxc = (0,0), 0, 0
     else:
-        n, exc, vxc = ks._numint.nr_uks(cell, ks.grids, ks.xc, (dm_a, dm_b), 0,
-                                        kpts, kpts_band)
+        n, exc, vxc = ks._numint.nr_uks(cell, ks.grids, ks.xc, (dm_a, dm_b),
+                                        hermi=hermi, kpts=kpts, kpts_band=kpts_band)
         logger.debug(ks, 'nelec by numeric integration = %s', n)
         t0 = logger.timer(ks, 'vxc', *t0)
 
@@ -123,6 +128,7 @@ def get_veff_ph(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if dm is None: dm = ks.make_rdm1()
     if kpts is None: kpts = ks.kpts
     t0 = (logger.process_clock(), logger.perf_counter())
+    check_numint(ks)
 
     omega, alpha, hyb = ks._numint.rsh_and_hybrid_coeff(ks.xc, spin=cell.spin)
     hybrid = abs(hyb) > 1e-10
@@ -139,15 +145,6 @@ def get_veff_ph(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
         dm_ks[k, nao:, nao:] = la.inv(ovlp[k, nao:, nao:]) - dm_ks[k, nao:, nao:]
     dm_a = dm_ks[..., :nao, :nao]
     dm_b = dm_ks[..., nao:, nao:]
-
-    if not hybrid and isinstance(ks.with_df, multigrid.MultiGridFFTDF):
-        n, exc, vxc = multigrid.nr_gks(ks.with_df, ks.xc, dm_ks, hermi,
-                                       kpts, kpts_band,
-                                       with_j=True, return_j=False)
-        logger.debug(ks, 'nelec by numeric integration = %s', n)
-        vxc[..., nao:, nao:] *= -1
-        t0 = logger.timer(ks, 'vxc', *t0)
-        return vxc
 
     # ndim = 3 : dm.shape = (nkpts, nso, nso)
     ground_state = (dm.ndim == 3 and kpts_band is None)

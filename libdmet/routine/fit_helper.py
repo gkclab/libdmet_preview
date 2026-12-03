@@ -919,7 +919,6 @@ class CIAHMinimizer(CIAHOptimizerMixin):
     kf_trust_region = 2.0
 
     def __init__(self, func, grad, h_op, h_diag=None):
-        ciah.CIAHOptimizerMixin.__init__(self)
         self.stdout = sys.stdout
         self.verbose = 5
 

@@ -281,7 +281,42 @@ def test_bond_analysis_pbc():
     ovlp = make_basis.transform_h1_to_mo_mol(ovlp, C_ao_iao)
     pairs_r, dis_r, orders_r = lattice.get_bond_order_all(cell, rdm1, ovlp, length_range=[0.5, 2.0], labels=lo_labels)
 
+def test_set_Ham_smearing():
+    """
+    Lattice.set_Ham with a KRKS smeared by pyscf: pyscf >= 2.4 smearing_
+    returns an instance of a subclass whose __init__ takes an SCF object.
+    """
+    from pyscf.pbc import gto, df, dft
+    from pyscf.pbc.scf.addons import smearing_
+    from libdmet.system import lattice
+    from libdmet.basis_transform import make_basis
+
+    cell = gto.Cell()
+    cell.a = np.diag([10.0, 10.0, 3.0])
+    cell.atom = 'H 5.0 5.0 0.75; H 5.0 5.0 2.25'
+    cell.basis = '321g'
+    cell.verbose = 0
+    cell.build(unit='Angstrom')
+
+    Lat = lattice.Lattice(cell, [1, 1, 3])
+    gdf = df.GDF(cell, Lat.kpts)
+    gdf.build()
+    kmf = dft.KRKS(cell, Lat.kpts)
+    kmf.xc = 'pbe'
+    kmf.with_df = gdf
+    kmf = smearing_(kmf, sigma=0.01, method='fermi')
+    kmf.kernel()
+
+    C_ao_lo, C_val, C_virt = make_basis.get_C_ao_lo_iao(Lat, kmf, minao='minao',
+                                                        full_return=True)
+    nval = C_val.shape[-1]
+    Lat.set_val_virt_core(nval, cell.nao_nr() - nval, 0)
+    Lat.set_Ham(kmf, gdf, C_ao_lo, eri_symmetry=4)
+    assert type(Lat.kmf_sc) is dft.krks.KRKS
+    assert Lat.kmf_sc.xc == kmf.xc
+
 if __name__ == '__main__':
+    test_set_Ham_smearing()
     test_bond_analysis()
     test_bond_analysis_pbc()
     test_neighbor()

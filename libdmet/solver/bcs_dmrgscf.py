@@ -395,10 +395,10 @@ class BCS_DMRGSCF(mc1step_uhf.CASSCF):
         if micro is None: micro = self.max_cycle_micro
         if callback is None: callback = self.callback
 
-        if self.verbose > pyscflogger.QUIET:
-            pyscf.gto.mole.check_sanity(self, self._keys, self.stdout)
-
-        self.mol.check_sanity(self)
+        # attribute check only: UCASBase.check_sanity asserts UHF electron
+        # counts, which do not apply to the quasiparticle CAS (nelecas passed
+        # to UCASSCF is a placeholder)
+        pyscf.lib.StreamObject.check_sanity(self)
         self.dump_flags()
 
         self.converged, self.e_tot, e_cas, self.ci, self.mo_coeff = \

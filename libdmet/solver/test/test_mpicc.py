@@ -183,5 +183,235 @@ def t_mpicc(ooccd=False):
 
     return
 
+def test_mpicc_e_tot():
+    """
+    mpicc.GCCSD.run and MPIGCCDAsFCISolver.kernel return the total CC energy
+    E_HF + E_corr (H0 or ecore included), as cc.CCSD.run and
+    cc.CCDAsFCISolver.kernel do:
+    (1) GCCSD after the GHF SCF of mpicc_main;
+    (2) GCCD of the fixed determinant of MO integrals with ecore (OO-CCD).
+    The mpirun call of mpicc_main is replaced by mpicc_main.main in this
+    process (a single-process MPI pool).
+    """
+    import os
+    import types
+    import tempfile
+    import numpy as np
+    import pytest
+    pytest.importorskip("mpi4pyscf")
+    from pyscf import gto, scf, ao2mo
+    from libdmet.system import integral
+    from libdmet.utils.misc import tile_eri
+    from libdmet.solver import cc, mpicc, mpicc_main
+
+    def _call(self):
+        mpicc_main.main(os.path.join(self.tmp_dir,
+                                     "%s.inp.%03d" % (self.name, self.count)))
+        self.count += 1
+
+    mol = gto.M(atom='H 0 0 0; F 0 0 1.1', basis='321g', verbose=0)
+    rhf = scf.RHF(mol).run()
+    mf = scf.addons.convert_to_ghf(rhf)
+    nso = mf.mo_coeff.shape[-1]
+    nelec = mol.nelectron
+    eri = ao2mo.restore(4, rhf._eri, mol.nao_nr())
+    eri = tile_eri(eri, eri, eri)
+    dm0 = mf.make_rdm1()
+    def make_Ham():
+        return integral.Integral(nso, True, False, mf.energy_nuc(),
+                                 {"cd": mf.get_hcore()[None]},
+                                 {"ccdd": eri[None]}, ovlp=mf.get_ovlp())
+    C = mf.mo_coeff
+    h1 = C.T @ mf.get_hcore() @ C
+    h2 = ao2mo.restore(1, ao2mo.full(eri, C), nso)
+    ecore = 1.5
+
+    E_ref = cc.CCSD(ghf=True, tol=1e-10, tol_normt=1e-7).run(
+                make_Ham(), nelec=nelec, dm0=dm0)[1]
+    E_ccd_ref = cc.CCDAsFCISolver(ghf=True, conv_tol=1e-10,
+                                  conv_tol_normt=1e-7).kernel(
+                    h1, h2, nso, (nelec//2, nelec//2), ecore=ecore)[0]
+
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chdir(tmp) # the solvers write ./tmp, ./int.h5 and ./rdm_gcc.h5
+        try:
+            solver = mpicc.GCCSD(tol=1e-10, tol_normt=1e-7)
+            solver._call = types.MethodType(_call, solver)
+            E = solver.run(make_Ham(), nelec=nelec, dm0=dm0)[1]
+            print("GCCSD E (mpicc)", E, "E (serial)", E_ref)
+            assert abs(E - E_ref) < 1e-8
+
+            fcisolver = mpicc.MPIGCCDAsFCISolver(conv_tol=1e-10,
+                                                 conv_tol_normt=1e-7)
+            fcisolver._call = types.MethodType(_call, fcisolver)
+            E = fcisolver.kernel(h1, h2, nso, (nelec//2, nelec//2),
+                                 ecore=ecore)[0]
+            print("GCCD E (mpicc)", E, "E (serial)", E_ccd_ref)
+            assert abs(E - E_ccd_ref) < 1e-8
+        finally:
+            os.chdir(cwd)
+
+def test_mpicc_ooccd_approx_l_restart():
+    """
+    GHF OO-CCD (scf_solver.SCFSolver) with approx_l and restart: the MPI CI
+    solver (MPIGCCDAsFCISolver, mpicc_main in this process) gives the total
+    energy of the serial one (cc.CCDAsFCISolver). approx_l takes lambda = t
+    of each CCD call; the restarted calls restore the t of the previous call
+    as the initial guess, not its lambda.
+    """
+    import os
+    import pickle
+    import tempfile
+    from unittest import mock
+    import pytest
+    pytest.importorskip("mpi4pyscf")
+    from pyscf import gto, scf, ao2mo
+    from libdmet.system import integral
+    from libdmet.utils.misc import tile_eri
+    from libdmet.solver import scf_solver, mpicc, mpicc_main
+
+    restarts = [] # restart flag of each mpicc_main call
+    def _call(self):
+        fname = os.path.join(self.tmp_dir,
+                             "%s.inp.%03d" % (self.name, self.count))
+        with open(fname, "rb") as f:
+            restarts.append(pickle.load(f)["restart"])
+        mpicc_main.main(fname)
+        self.count += 1
+
+    mol = gto.M(atom='Li 0 0 0; H 0 0 1.6', basis='sto-3g', verbose=0)
+    rhf = scf.RHF(mol).run()
+    mf = scf.addons.convert_to_ghf(rhf)
+    eri = ao2mo.restore(4, rhf._eri, mol.nao_nr())
+    Ham = integral.Integral(mf.mo_coeff.shape[-1], True, False,
+                            mf.energy_nuc(), {"cd": mf.get_hcore()[None]},
+                            {"ccdd": tile_eri(eri, eri, eri)[None]},
+                            ovlp=mf.get_ovlp())
+
+    E = []
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        # the solvers write ./tmp, ./int.h5, ./rdm_gcc.h5 and the restart
+        # files mcscf_u.npy and fcc__rank0.h5
+        os.chdir(tmp)
+        try:
+            # the MPI CI solver is built in SCFSolver.run
+            with mock.patch.object(mpicc.MPIGCCDAsFCISolver, "_call", _call):
+                for use_mpi in (False, True):
+                    solver = scf_solver.SCFSolver(
+                            ghf=True, ooccd=True, use_mpi=use_mpi,
+                            restart=True, approx_l=True, mc_conv_tol=1e-8,
+                            ci_conv_tol=1e-9, tol_normt=1e-7, scf_newton=False)
+                    E.append(solver.run(Ham, nelec=mol.nelectron,
+                                        scf_max_cycle=0,
+                                        dm0=mf.make_rdm1())[1])
+        finally:
+            os.chdir(cwd)
+    print("OO-CCD E (mpicc)", E[1], "E (serial)", E[0])
+    assert restarts.count(True) >= 1 # the MPI solver ran, also restarted
+    assert abs(E[1] - E[0]) < 1e-8
+
+def test_mpicc_inp():
+    """
+    Input of mpicc_main written by mpicc.GCCSD.run and
+    MPIGCCDAsFCISolver.kernel (no mpi4pyscf or mpirun: _call loads the input
+    as mpicc_main does and writes e_file and rdm_file):
+    (1) the customized reference (mo_*_custom) is that of the call, None
+        without it, as in cc.CCSD.run;
+    (2) GCCSD: scaled exchange (alpha), smearing (beta) and ccd, which
+        mpicc_main implements, are written; a run-time ccd equal to that of
+        the constructor is accepted;
+    (3) MPIGCCDAsFCISolver: no scaled exchange (alpha None) and no smearing
+        (beta inf) for the fixed determinant of the MO integrals;
+    (4) options of cc.CCSD and cc.CCDAsFCISolver that mpicc_main does not
+        implement raise NotImplementedError, at construction, and the
+        run-time ccd (differing from that of the constructor), ccsdt and Mu
+        of cc.CCSD.run raise it in GCCSD.run.
+    """
+    import os
+    import types
+    import pickle
+    import tempfile
+    import h5py
+    import numpy as np
+    import pytest
+    from libdmet.system import integral
+    from libdmet.solver import mpicc
+
+    norb = 4
+    nelec = 2
+    h1 = np.zeros((norb, norb))
+    h2 = np.zeros((norb,) * 4)
+    def make_Ham():
+        return integral.Integral(norb, True, False, 0.0, {"cd": h1[None]},
+                                 {"ccdd": h2[None]}, ovlp=np.eye(norb))
+
+    inps = []
+    def _call(self):
+        with open(os.path.join(self.tmp_dir, "%s.inp.%03d"
+                               % (self.name, self.count)), "rb") as f:
+            inp = pickle.load(f)
+        inps.append(inp)
+        np.save(inp["e_file"], 0.0)
+        with h5py.File(inp["rdm_file"], "w") as f:
+            f["rdm1"] = np.zeros((norb, norb))
+            if inp["calc_rdm2"]:
+                f["rdm2"] = np.zeros((norb,) * 4)
+        self.count += 1
+
+    mo = {"mo_coeff_custom": np.eye(norb)[::-1],
+          "mo_energy_custom": np.arange(norb, dtype=float),
+          "mo_occ_custom": np.array([1.0, 1.0, 0.0, 0.0])}
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chdir(tmp) # the solvers write ./tmp, ./int.h5 and ./rdm_gcc.h5
+        try:
+            solver = mpicc.GCCSD()
+            solver._call = types.MethodType(_call, solver)
+            solver.run(make_Ham(), nelec=nelec)
+            solver.run(make_Ham(), nelec=nelec, **mo)
+            solver.run(make_Ham(), nelec=nelec)
+            for key, val in mo.items():
+                assert inps[0][key] is None
+                assert np.array_equal(inps[1][key], val)
+                assert inps[2][key] is None
+            # kept in tmp: a run that does not raise writes its files
+            for key, val in (("ccd", True), ("ccsdt", True), ("Mu", 0.1)):
+                with pytest.raises(NotImplementedError, match=key):
+                    solver.run(make_Ham(), nelec=nelec, **{key: val})
+
+            solver = mpicc.GCCSD(ccd=True, alpha=0.5, beta=10.)
+            solver._call = types.MethodType(_call, solver)
+            solver.run(make_Ham(), nelec=nelec, ccd=True)
+            assert inps[3]["ccd"] is True
+            assert inps[3]["alpha"] == 0.5 and inps[3]["beta"] == 10.
+            for val in (False, None): # CCSD requested of a CCD solver
+                with pytest.raises(NotImplementedError, match="ccd"):
+                    solver.run(make_Ham(), nelec=nelec, ccd=val)
+
+            fcisolver = mpicc.MPIGCCDAsFCISolver()
+            fcisolver._call = types.MethodType(_call, fcisolver)
+            fcisolver.kernel(h1, h2, norb, (nelec//2, nelec//2))
+            assert inps[4]["alpha"] is None and inps[4]["beta"] == np.inf
+            assert all(inps[4][key] is None for key in mo)
+        finally:
+            os.chdir(cwd)
+
+    for key, val in (("ghf", False), ("linear", True), ("tcc", True),
+                     ("ite", "krylov")):
+        with pytest.raises(NotImplementedError, match=key):
+            mpicc.GCCSD(**{key: val})
+    for key, val in (("linear", True), ("fix_fcivec", True), ("alpha", 0.5),
+                     ("Mu", 0.1)):
+        with pytest.raises(NotImplementedError, match=key):
+            mpicc.MPIGCCDAsFCISolver(**{key: val})
+    # as scf_solver.SCFSolver builds it for UHF OO-CCD
+    with pytest.raises(NotImplementedError, match="ghf"):
+        mpicc.MPIGCCDAsFCISolver(restricted=False, ghf=False)
+
 if __name__ == "__main__":
+    test_mpicc_e_tot()
+    test_mpicc_ooccd_approx_l_restart()
+    test_mpicc_inp()
     t_mpicc(ooccd=True)

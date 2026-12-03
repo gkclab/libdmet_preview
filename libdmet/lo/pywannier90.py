@@ -376,8 +376,9 @@ class W90:
                 k2_scaled = self.kpt_latt[:, k2_idx] + \
                         self.nncell[:, k_idx, b_idx]
                 k2 = self.cell.get_abs_kpts(k2_scaled)
-                # G = b, kj = (k + b), q = 0
-                ovlp_ao = df.ft_ao.ft_aopair(self.cell, Gv=k2-k1, \
+                # G = b, kj = (k + b), q = 0. Gv has shape (nG, 3): pyscf 2.1 -
+                # 2.14 do not reshape a 1-D Gv and silently return a wrong M.
+                ovlp_ao = df.ft_ao.ft_aopair(self.cell, Gv=(k2-k1).reshape(1, 3), \
                         kpti_kptj=[k1, k2], q=np.zeros(3))[0]
                 Cm = self.mo_coeff[k_idx][:, self.band_included_list]
                 Cn = self.mo_coeff[k2_idx][:, self.band_included_list]

@@ -20,7 +20,7 @@ from math import cos, sin, atan, pi
 from pyscf import gto, lib
 from pyscf.lib import logger
 from pyscf.scf import hf
-from pyscf.lo import edmiston
+from pyscf.lo import edmiston, boys
 from pyscf.soscf import ciah
 from pyscf.tools import mo_mapping
 
@@ -107,16 +107,10 @@ class EdmistonRuedenberg(edmiston.EdmistonRuedenberg):
         Support customized eri and jk_func.
         jk_func should take two arguments dm and eri.
         """
-        try:
-            from pyscf.soscf.ciah import CIAHOptimizerMixin
-        except ImportError or AttributeError:
-            from pyscf.soscf.ciah import CIAHOptimizer as CIAHOptimizerMixin
-        CIAHOptimizerMixin.__init__(self)
-
-        self.mo_coeff = np.array(mo_coeff, copy=True)
-        nao, nmo = self.mo_coeff.shape
+        mo_coeff = np.array(mo_coeff, copy=True)
+        nao, nmo = mo_coeff.shape
         if eri is None: # real mol
-            self.mol = mol
+            edmiston.EdmistonRuedenberg.__init__(self, mol, mo_coeff)
             self.ovlp = mol.intor_symmetric('int1e_ovlp')
             self.jk_func = hf.get_jk
         else: # customized Ham
@@ -124,12 +118,14 @@ class EdmistonRuedenberg(edmiston.EdmistonRuedenberg):
             assert mol is None
             assert jk_func is not None
 
+            # placeholder Mole, only provides stdout and verbose
             mol = gto.Mole()
             mol.incore_anyway = True
             if log.Level[log.verbose] >= log.Level["RESULT"]:
                 mol.build(verbose=4, dump_input=False)
             else:
                 mol.build(verbose=2, dump_input=False)
+            edmiston.EdmistonRuedenberg.__init__(self, mol, mo_coeff)
             self.mol = None
 
             if ovlp is None:
@@ -137,8 +133,6 @@ class EdmistonRuedenberg(edmiston.EdmistonRuedenberg):
             self.ovlp = ovlp
             self.jk_func = jk_func
 
-        self.stdout = mol.stdout
-        self.verbose = mol.verbose
         self.eri = eri
 
         keys = set(('conv_tol', 'conv_tol_grad', 'max_cycle', 'max_iters',
@@ -146,8 +140,13 @@ class EdmistonRuedenberg(edmiston.EdmistonRuedenberg):
                     'ah_max_cycle', 'init_guess'))
         self._keys = set(self.__dict__.keys()).union(keys)
 
-    def get_jk(self, u):
-        mo_coeff = np.dot(self.mo_coeff, u)
+    def get_jk(self, u=None):
+        # u=None: the current orbitals self.mo_coeff (pyscf >= 2.14 calls
+        # gen_g_hop() etc. without u, e.g. in stability())
+        if u is None:
+            mo_coeff = self.mo_coeff
+        else:
+            mo_coeff = np.dot(self.mo_coeff, u)
         nmo = mo_coeff.shape[-1]
         dms = [np.outer(mo_coeff[:, i], mo_coeff[:, i].conj()) for i in range(nmo)]
         if self.eri is None:

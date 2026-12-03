@@ -24,6 +24,21 @@ from libdmet.routine.krkspu import set_U, make_minao_lo
 
 DIAG = False
 
+def _get_veff_ks(ks, cell, dm, dm_last, vhf_last, hermi, kpts, kpts_band):
+    """
+    J + V_xc of the KS base class: kuks, or kuks_ksymm for IBZ k-points.
+    super(ks.__class__, ks).get_veff would recurse for an instance of a
+    subclass, e.g. with pyscf >= 2.4 smearing_ or with newton.
+    """
+    if hasattr(kpts, "kpts_ibz"):
+        from pyscf.pbc.dft import kuks_ksymm # pyscf >= 2.1
+        return kuks_ksymm.get_veff(ks, cell=cell, dm=dm, dm_last=dm_last,
+                                   vhf_last=vhf_last, hermi=hermi, kpts=kpts,
+                                   kpts_band=kpts_band)
+    return kuks.get_veff(ks, cell=cell, dm=dm, dm_last=dm_last,
+                         vhf_last=vhf_last, hermi=hermi, kpts=kpts,
+                         kpts_band=kpts_band)
+
 def get_veff(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
              kpts=None, kpts_band=None):
     """
@@ -34,9 +49,7 @@ def get_veff(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if kpts is None: kpts = ks.kpts
 
     # J + V_xc
-    vxc = super(ks.__class__, ks).get_veff(cell=cell, dm=dm, dm_last=dm_last,
-                                           vhf_last=vhf_last, hermi=hermi, kpts=kpts,
-                                           kpts_band=kpts_band)
+    vxc = _get_veff_ks(ks, cell, dm, dm_last, vhf_last, hermi, kpts, kpts_band)
 
     # V_U
     C_ao_lo = ks.C_ao_lo
@@ -103,9 +116,7 @@ def get_veff_diag(ks, cell=None, dm=None, dm_last=0, vhf_last=0, hermi=1,
     if kpts is None: kpts = ks.kpts
 
     # J + V_xc
-    vxc = super(ks.__class__, ks).get_veff(cell=cell, dm=dm, dm_last=dm_last,
-                                           vhf_last=vhf_last, hermi=hermi, kpts=kpts,
-                                           kpts_band=kpts_band)
+    vxc = _get_veff_ks(ks, cell, dm, dm_last, vhf_last, hermi, kpts, kpts_band)
 
     # V_U
     C_ao_lo = ks.C_ao_lo

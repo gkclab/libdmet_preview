@@ -80,7 +80,6 @@ def test_martin_basis():
         kmf = scf.KRHF(cell, kpts, exxdiv=exxdiv)
         kmf.with_df = gdf
         kmf.with_df._cderi = gdf_fname
-        kmf = molscf.addons.remove_linear_dep_(kmf, threshold=eps)
         kmf.conv_tol = kmf_conv_tol
         kmf.max_cycle = kmf_max_cycle
         kmf.chkfile = chkfname
@@ -98,7 +97,10 @@ def test_martin_basis():
         np.save('ovlp.npy', ovlp)
         kmf.get_hcore = lambda *args: hcore
         kmf.get_ovlp = lambda *args: ovlp
-        kmf.kernel()
+        # keep every AO direction (min overlap eigenvalue 1.02e-7 is below
+        # the PySCF >= 2.13 default removal threshold 1e-6)
+        with lib.temporary_env(molscf.hf, remove_overlap_zero_eigenvalue=False):
+            kmf.kernel()
 
 
     kmf.mo_coeff = np.asarray(kmf.mo_coeff)
