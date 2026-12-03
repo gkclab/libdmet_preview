@@ -41,6 +41,14 @@ def test_uicasscf():
     print(emc - -2.9782774463926618)
     assert abs(emc - -2.9782774463926618) < 5e-7
 
+    # mcscf chkfile written by dump_chk (default mc.chkfile = m.chkfile)
+    from pyscf import lib
+    chk = lib.chkfile.load(mc.chkfile, 'mcscf')
+    assert abs(chk['e_cas'] - mc.e_cas) < 1e-10
+    assert chk['mo_occ'].shape == (2, mol.nao_nr())
+    casdm1 = mc.fcisolver.make_rdm1s(mc.ci, mc.ncas, mc.nelecas)
+    assert abs(chk['casdm1'] - np.asarray(casdm1)).max() < 1e-5
+
     C = m.mo_coeff
     h1e = [mdot(C[0].T, m.get_hcore(), C[0]), mdot(C[1].T, m.get_hcore(), C[1])]
     h1e = np.asarray(h1e)
@@ -68,6 +76,15 @@ def test_uicasscf():
     print ("diff to ref")
     print(emc - -2.9782774463926618)
     assert abs(emc - -2.9782774463926618) < 5e-7
+
+    # casci without eris: the spin-dependent (aa, bb, ab) ERIs are in the UHF
+    # MO basis, so at mo = (I, I) the energy equals pyscf UCASCI on m
+    from pyscf import mcscf
+    e_ref = mcscf.UCASCI(m, 4, (2,1)).kernel(m.mo_coeff)[0]
+    nao = mol.nao_nr()
+    mc = UCASSCF(myscf.mf, 4, (2,1))
+    e_cas = mc.casci(np.asarray((np.eye(nao), np.eye(nao))))[0]
+    assert abs(e_cas - e_ref) < 1e-9
 
 
 if __name__ == "__main__":

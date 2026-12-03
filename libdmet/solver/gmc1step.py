@@ -1005,9 +1005,11 @@ To enable the solvent model for CASSCF, the following code needs to be called
             mo_energy = envs['mo_energy']
         else:
             mo_energy = 'None'
+        # keywords: pyscf >= 2.13 inserted nelecas after ncas
         chkfile.dump_mcscf(self, self.chkfile, 'mcscf', envs['e_tot'],
-                           mo_coeff, ncore, self.ncas, mo_occ,
-                           mo_energy, envs['e_cas'], civec, envs['casdm1'],
+                           mo_coeff, ncore, self.ncas, mo_occ=mo_occ,
+                           mo_energy=mo_energy, e_cas=envs['e_cas'],
+                           ci_vector=civec, casdm1=envs['casdm1'],
                            overwrite_mol=False)
         return self
 

@@ -758,11 +758,12 @@ class UCASSCF(ucasci.UCASCI):
 
     def casci(self, mo_coeff, ci0=None, eris=None, verbose=None, envs=None):
         if eris is None:
-            fcasci = copy.copy(self)
-            fcasci.ao2mo = self.get_h2cas
-        else:
-            fcasci = _fake_h_for_fast_casci(self, mo_coeff, eris,
-                                            eri_ab_mid=self.eri_ab_mid)
+            # libdmet's own integrals, which handle the spin-dependent ERIs of
+            # UIHF and eri_ab_mid (get_h2cas uses pyscf's spin-free
+            # UCASCI.ao2mo, which is not implemented in pyscf >= 2.4)
+            eris = self.ao2mo(mo_coeff)
+        fcasci = _fake_h_for_fast_casci(self, mo_coeff, eris,
+                                        eri_ab_mid=self.eri_ab_mid)
 
         log = logger.new_logger(self, verbose)
 
@@ -1059,9 +1060,11 @@ class UCASSCF(ucasci.UCASCI):
             mo_occ[1,ncore[1]:noccb] = envs['casdm1'][1].diagonal()
         mo_energy = 'None'
 
+        # keywords: pyscf >= 2.13 inserted nelecas after ncas
         chkfile.dump_mcscf(self, self.chkfile, 'mcscf', envs['e_tot'],
-                           mo_coeff, ncore, ncas, mo_occ,
-                           mo_energy, envs['e_cas'], civec, envs['casdm1'],
+                           mo_coeff, ncore, ncas, mo_occ=mo_occ,
+                           mo_energy=mo_energy, e_cas=envs['e_cas'],
+                           ci_vector=civec, casdm1=envs['casdm1'],
                            overwrite_mol=False)
         return self
 
