@@ -1,0 +1,2728 @@
+Dec 12 19:23:56 ####### 
+                ####### libDMET   version 0.5
+                ####### A periodic DMET library for lattice model and realistic solid.
+                ####### 
+Dec 12 19:23:57    INFO ImportError in SHCI solver, settings.py should be set in pyscf
+#INFO: **** input file is /home/zhcui/program/libdmet_preview_ZHC/libdmet/test/test_self_consistency.py ****
+#!/usr/bin/env python
+
+'''
+Test DMET with self-consistency.
+'''
+
+import os, sys
+import numpy as np
+import scipy.linalg as la
+import pytest
+
+@pytest.mark.parametrize(
+    "orth", [True, False]
+)
+@pytest.mark.parametrize(
+    "kind", ['svd', 'eig']
+)
+def test_self_consistency(orth, kind):
+    """
+    Test self consistency with H6 321G, FCI@RHF.
+    """
+    from pyscf import lib, fci, ao2mo
+    from pyscf.pbc.lib import chkfile
+    from pyscf.pbc import scf, gto, df, dft, cc
+
+    from libdmet.system import lattice
+    from libdmet.basis_transform import make_basis
+    from libdmet.basis_transform import eri_transform
+
+    from libdmet.utils import logger as log
+    import libdmet.dmet.Hubbard as dmet
+
+    log.verbose = "DEBUG1"
+    np.set_printoptions(4, linewidth=1000, suppress=False)
+
+    ### ************************************************************
+    ### System settings
+    ### ************************************************************
+
+    cell = lattice.HChain()
+    cell.basis = '321G'
+    cell.verbose = 4
+    cell.precision = 1e-12
+    cell.build(unit='Angstrom')
+
+    kmesh = [1, 1, 3]
+    Lat = lattice.Lattice(cell, kmesh)
+    kpts = Lat.kpts
+    nao = Lat.nao
+    nkpts = Lat.nkpts
+
+    exxdiv = None
+    #exxdiv = 'ewald'
+
+    ### ************************************************************
+    ### DMET settings
+    ### ************************************************************
+
+    # system
+    Filling = cell.nelectron / float(Lat.nscsites*2.0)
+    restricted = True
+    bogoliubov = False
+    int_bath = True
+    nscsites = Lat.nscsites
+    Mu = 0.0
+    last_dmu = 0.0
+    #last_dmu = 0.000349788363
+    beta = np.inf
+    #beta = 1000.0
+
+    # DMET SCF control
+    MaxIter = 100
+    u_tol = 1.0e-5
+    E_tol = 1.0e-6
+    iter_tol = 4
+
+    # DIIS
+    adiis = lib.diis.DIIS()
+    adiis.space = 4
+    diis_start = 4
+    dc = dmet.FDiisContext(adiis.space)
+    trace_start = 3
+
+    # solver and mu fit
+    FCI = dmet.impurity_solver.FCI(restricted=restricted, tol=1e-12)
+    solver = FCI
+    solver.scfsolver.chkname = "test.chk"
+
+    nelec_tol = 1.0e-6
+    delta = 0.01
+    step = 0.1
+    load_frecord = False
+
+    # vcor fit
+    imp_fit = False
+    emb_fit_iter = 500 # embedding fitting
+    full_fit_iter = 0
+
+    # vcor initialization
+    vcor = dmet.VcorLocal(restricted, bogoliubov, nscsites)
+    z_mat = np.zeros((2, nscsites, nscsites))
+    vcor.assign(z_mat)
+
+    ### ************************************************************
+    ### SCF Mean-field calculation
+    ### ************************************************************
+
+    log.section("\nSolving SCF mean-field problem\n")
+
+    gdf_fname = 'gdf_ints.h5'
+    gdf = df.GDF(cell, kpts)
+    gdf._cderi_to_save = gdf_fname
+    #if not os.path.isfile(gdf_fname):
+    if True:
+        gdf.build()
+
+    chkfname = 'hchain.chk'
+    #if os.path.isfile(chkfname):
+    if False:
+        kmf = scf.KRHF(cell, kpts, exxdiv=exxdiv).density_fit()
+        kmf.with_df = gdf
+        kmf.with_df._cderi = 'gdf_ints.h5'
+        kmf.conv_tol = 1e-12
+        kmf.max_cycle = 300
+        data = chkfile.load(chkfname, 'scf')
+        kmf.__dict__.update(data)
+    else:
+        kmf = scf.KRHF(cell, kpts, exxdiv=exxdiv).density_fit()
+        kmf.with_df = gdf
+        kmf.with_df._cderi = 'gdf_ints.h5'
+        kmf.conv_tol = 1e-12
+        kmf.max_cycle = 300
+        kmf.chkfile = chkfname
+        kmf.kernel()
+        assert(kmf.converged)
+
+
+    ### ************************************************************
+    ### Pre-processing, LO and subspace partition
+    ### ************************************************************
+
+    log.section("\nPre-process, orbital localization and subspace partition\n")
+    kmf = Lat.symmetrize_kmf(kmf)
+    C_ao_iao, C_ao_iao_val, C_ao_iao_virt, lo_labels = \
+            make_basis.get_C_ao_lo_iao(Lat, kmf, minao='minao',
+                                       full_return=True,
+                                       return_labels=True)
+    C_ao_iao = Lat.symmetrize_lo(C_ao_iao)
+
+    ncore = 0
+    nval = C_ao_iao_val.shape[-1]
+    nvirt = cell.nao_nr() - ncore - nval
+    Lat.set_val_virt_core(nval, nvirt, ncore)
+
+    # use IAO orbital as Wannier's guess
+    C_ao_lo = C_ao_iao
+    Lat.set_Ham(kmf, gdf, C_ao_lo)
+
+    ### ************************************************************
+    ### DMET procedure
+    ### ************************************************************
+
+    # DMET main loop
+    E_old = 0.0
+    conv = False
+    history = dmet.IterHistory()
+    dVcor_per_ele = None
+    if load_frecord:
+        dmet.SolveImpHam_with_fitting.load("./frecord")
+
+    for iter in range(MaxIter):
+        log.section("\nDMET Iteration %d\n", iter)
+
+        log.section("\nsolving mean-field problem\n")
+        log.result("Vcor =\n%s", vcor.get())
+        log.result("Mu (guess) = %20.12f", Mu)
+        rho, Mu, res = dmet.RHartreeFock(Lat, vcor, Filling, Mu, beta=beta,
+                                         ires=True, symm=True, labels=lo_labels)
+        Lat.update_Ham(rho*2.0)
+
+        log.section("\nconstructing impurity problem\n")
+        ImpHam, H1e, basis = dmet.ConstructImpHam(Lat, rho, vcor, matching=True,
+                                                  int_bath=int_bath, orth=orth,
+                                                  incore=True, kind=kind)
+        ImpHam = dmet.apply_dmu(Lat, ImpHam, basis, last_dmu)
+        basis_k = Lat.R2k_basis(basis)
+
+        log.section("\nsolving impurity problem\n")
+        solver_args = {"nelec": min((Lat.ncore+Lat.nval)*2, \
+                cell.nelectron*nkpts), \
+                "dm0": dmet.foldRho_k(res["rho_k"], basis_k)*2.0}
+        rhoEmb, EnergyEmb, ImpHam, dmu = \
+            dmet.SolveImpHam_with_fitting(Lat, Filling, ImpHam, basis, solver, \
+            solver_args=solver_args, thrnelec=nelec_tol, \
+            delta=delta, step=step)
+        dmet.SolveImpHam_with_fitting.save("./frecord")
+        last_dmu += dmu
+        rhoImp, EnergyImp, nelecImp = \
+                dmet.transformResults(rhoEmb, EnergyEmb, basis, ImpHam, H1e, \
+                lattice=Lat, last_dmu=last_dmu, int_bath=int_bath, \
+                solver=solver, solver_args=solver_args, add_vcor_to_E=False, \
+                vcor=vcor, rebuild_veff=False, labels=lo_labels)
+        EnergyImp *= nscsites
+        log.result("last_dmu = %20.12f", last_dmu)
+        log.result("E(DMET) = %20.12f", EnergyImp)
+        solver.twopdm = None
+
+        #np.save("rdm1_imp_ref0", rhoImp)
+        #exit()
+
+        dump_res_iter = np.array([Mu, last_dmu, vcor.param, rhoEmb, basis, rhoImp, \
+                C_ao_lo, rho, Lat.getFock(kspace=False)], dtype=object)
+        np.save('./dmet_iter_%s.npy'%(iter), dump_res_iter, allow_pickle=True)
+
+        log.section("\nfitting correlation potential\n")
+        vcor_new, err = dmet.FitVcor(rhoEmb, Lat, basis, \
+                vcor, beta, Filling, MaxIter1=emb_fit_iter,
+                MaxIter2=full_fit_iter, method='CIAH', \
+                imp_fit=imp_fit, ytol=1e-7, gtol=1e-4)
+
+        if iter >= trace_start:
+            # to avoid spiral increase of vcor and mu
+            log.result("Keep trace of vcor unchanged")
+            vcor_new = dmet.make_vcor_trace_unchanged(vcor_new, vcor)
+
+        dVcor_per_ele = la.norm(vcor_new.param - vcor.param) / (len(vcor.param))
+        dE = EnergyImp - E_old
+        E_old = EnergyImp
+
+        if iter >= diis_start:
+            pvcor = adiis.update(vcor_new.param)
+            dc.nDim = adiis.get_num_vec()
+        else:
+            pvcor = vcor_new.param
+
+        dVcor_per_ele = la.norm(pvcor - vcor.param) / (len(vcor.param))
+        vcor.update(pvcor)
+        log.result("trace of vcor: %s", \
+                np.sum(np.diagonal((vcor.get())[:2], 0, 1, 2), axis=1))
+
+        history.update(EnergyImp, err, nelecImp, dVcor_per_ele, dc)
+        history.write_table()
+
+        if dVcor_per_ele < u_tol and abs(dE) < E_tol and iter > iter_tol :
+            conv = True
+            break
+
+    if orth:
+        assert abs(EnergyImp - -1.243085261466) < 1e-4
+    else:
+        assert abs(EnergyImp - -1.244083473465) < 1e-4
+        ### ************************************************************
+        ### compare with KCCSD
+        ### ************************************************************
+        mycc = cc.KCCSD(kmf)
+        mycc.kernel()
+        print ("KRCCSD energy (per unit cell)")
+        print (mycc.e_tot - cell.energy_nuc())
+
+        # compare with FCI
+        scell = Lat.bigcell
+        scell.verbose = 4
+        norb = scell.nao_nr()
+        mf = scf.RHF(scell, exxdiv=None).density_fit()
+        dm0 = Lat.expand(Lat.k2R(kmf.make_rdm1())).reshape(norb, norb)
+        mf.kernel(dm0)
+        C = mf.mo_coeff
+        h1e = C.conj().T.dot(mf.get_hcore()).dot(C)
+        eri = ao2mo.incore.full(mf._eri, mf.mo_coeff)
+        cisolver = fci.direct_spin1.FCI()
+        cisolver.max_cycle = 500
+        cisolver.conv_tol = 1e-12
+        e, fcivec = cisolver.kernel(h1e, eri, norb, (3,3))
+        print ("FCI energy")
+        print (e / nkpts)
+
+if __name__ == "__main__":
+    test_self_consistency(orth=True, kind='svd')
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='tp', release='6.8.0-41-generic', version='#41-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug  2 20:41:06 UTC 2024', machine='x86_64')  Threads 2
+Python 3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+numpy 1.26.4  scipy 1.13.1  h5py 3.11.0
+Date: Thu Dec 12 19:23:57 2024
+PySCF version 2.6.2
+PySCF path  /home/zhcui/program/pyscf_git
+GIT ORIG_HEAD a64f740c978eb6cc10eec53f0c50098fc4f543b2
+GIT HEAD (branch master) b556049b8104c9fb4735149fa65665f62443565e
+
+[ENV] PYSCF_EXT_PATH /
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 2
+[INPUT] num. electrons = 2
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 0
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = Angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 H      0.000000000000   0.000000000000   0.000000000000 AA    0.000000000000   0.000000000000   0.000000000000 Bohr   0.0
+[INPUT]  2 H      0.000000000000   0.000000000000   1.500000000000 AA    0.000000000000   0.000000000000   2.834589186848 Bohr   0.0
+
+Dec 12 19:23:57 ******* nuclear repulsion = 0.33208025028797
+Dec 12 19:23:57 ******* number of shells = 4
+Dec 12 19:23:57 ******* number of NR pGTOs = 6
+Dec 12 19:23:57 ******* number of NR cGTOs = 4
+Dec 12 19:23:57 ******* basis = 321G
+Dec 12 19:23:57 ******* ecp = {}
+Dec 12 19:23:57 ******* CPU time:         1.22
+Dec 12 19:23:57 ******* lattice vectors  a1 [18.897261246, 0.000000000, 0.000000000]
+Dec 12 19:23:57 *******                  a2 [0.000000000, 18.897261246, 0.000000000]
+Dec 12 19:23:57 *******                  a3 [0.000000000, 0.000000000, 5.669178374]
+Dec 12 19:23:57 ******* dimension = 3
+Dec 12 19:23:57 ******* low_dim_ft_type = None
+Dec 12 19:23:57 ******* Cell volume = 2024.5
+Dec 12 19:23:57 ******* rcut = 19.394747485037747 (nimgs = [2 2 4])
+Dec 12 19:23:57 ******* lattice sum = 105 cells
+Dec 12 19:23:57 ******* precision = 1e-12
+Dec 12 19:23:57 ******* pseudo = None
+Dec 12 19:23:57 ******* ke_cutoff = 642.6282828311163
+Dec 12 19:23:57 *******     = [217 217  67] mesh (3154963 PWs)
+Dec 12 19:23:57   DEBUG Using pyscf version 2.6.2
+Dec 12 19:23:57 ####### 
+                ####### Solving SCF mean-field problem
+                ####### 
+Dec 12 19:23:57 ******* 
+                ******* 
+Dec 12 19:23:57 ******* ******** <class 'pyscf.pbc.df.df.GDF'> ********
+Dec 12 19:23:57 ******* auxbasis = None
+Dec 12 19:23:57 ******* exp_to_discard = None
+Dec 12 19:23:57 ******* _cderi_to_save = gdf_ints.h5
+Dec 12 19:23:57 ******* len(kpts) = 3
+Dec 12 19:23:57 ******* Default auxbasis def2-svp-jkfit is used for H 321G
+Dec 12 19:23:57 ******* Drop 0 primitive fitting functions
+Dec 12 19:23:57 ******* make aux basis, num shells = 12, num cGTOs = 36
+Dec 12 19:23:57 ******* auxcell.rcut 14.853449038396011
+Dec 12 19:23:57 ******* 
+                ******* 
+Dec 12 19:23:57 ******* ******** <class 'pyscf.pbc.df.rsdf_builder._RSGDFBuilder'> ********
+Dec 12 19:23:57 ******* mesh = [31 31 11] (10571 PWs)
+Dec 12 19:23:57 ******* ke_cutoff = 12.436968235142707
+Dec 12 19:23:57 ******* omega = 0.3917870703145843
+Dec 12 19:23:57 ******* exclude_d_aux = True
+Dec 12 19:23:57 ******* exclude_dd_block = True
+Dec 12 19:23:57 ******* j2c_eig_always = False
+Dec 12 19:23:57 ******* has_long_range = True
+Dec 12 19:23:57 ******* 
+                ******* 
+Dec 12 19:23:57 ******* ******** <class 'pyscf.pbc.scf.khf.KRHF'> ********
+Dec 12 19:23:57 ******* method = KRHF
+Dec 12 19:23:57 ******* initial guess = minao
+Dec 12 19:23:57 ******* damping factor = 0
+Dec 12 19:23:57 ******* level_shift factor = 0
+Dec 12 19:23:57 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:57 ******* diis_start_cycle = 1
+Dec 12 19:23:57 ******* diis_space = 8
+Dec 12 19:23:57 ******* diis_damp = 0
+Dec 12 19:23:57 ******* SCF conv_tol = 1e-12
+Dec 12 19:23:57 ******* SCF conv_tol_grad = None
+Dec 12 19:23:57 ******* SCF max_cycles = 300
+Dec 12 19:23:57 ******* direct_scf = True
+Dec 12 19:23:57 ******* direct_scf_tol = 1e-13
+Dec 12 19:23:57 ******* chkfile to save SCF result = hchain.chk
+Dec 12 19:23:57 ******* max_memory 4000 MB (current use 209 MB)
+Dec 12 19:23:57 ******* 
+                ******* 
+Dec 12 19:23:57 ******* ******** PBC SCF flags ********
+Dec 12 19:23:57 ******* N kpts = 3
+Dec 12 19:23:57 ******* Exchange divergence treatment (exxdiv) = None
+Dec 12 19:23:57 ******* DF object = <pyscf.pbc.df.df.GDF object at 0x776fcbd68cb0>
+Dec 12 19:23:57 ******* Set gradient conv threshold to 1e-06
+Dec 12 19:23:57 ******* 
+                ******* 
+Dec 12 19:23:57 ******* ******** <class 'pyscf.pbc.df.rsdf_builder._RSNucBuilder'> ********
+Dec 12 19:23:57 ******* mesh = [35 35 11] (13475 PWs)
+Dec 12 19:23:57 ******* ke_cutoff = 15.35428177178112
+Dec 12 19:23:57 ******* omega = 0.4536862183710389
+Dec 12 19:23:57 ******* exclude_d_aux = False
+Dec 12 19:23:57 ******* exclude_dd_block = True
+Dec 12 19:23:57 ******* j2c_eig_always = False
+Dec 12 19:23:57 ******* has_long_range = True
+Dec 12 19:23:57 ******* init E= -0.615532995363748
+Dec 12 19:23:57 ******* HOMO = -0.2098158991  LUMO = 0.0521419938033
+Dec 12 19:23:58 ******* cycle= 1 E= -0.867464390607759  delta_E= -0.252  |g|= 0.0144  |ddm|= 1.21
+Dec 12 19:23:58 ******* HOMO = -0.271854630147  LUMO = 0.0417986434445
+Dec 12 19:23:58 ******* cycle= 2 E= -0.867489884259081  delta_E= -2.55e-05  |g|= 0.00131  |ddm|= 0.0149
+Dec 12 19:23:58 ******* HOMO = -0.271395149971  LUMO = 0.0423186244336
+Dec 12 19:23:58 ******* cycle= 3 E= -0.867490795947954  delta_E= -9.12e-07  |g|= 0.000476  |ddm|= 0.00402
+Dec 12 19:23:58 ******* HOMO = -0.27137766598  LUMO = 0.0423366410112
+Dec 12 19:23:58 ******* cycle= 4 E= -0.867491025915848  delta_E= -2.3e-07  |g|= 7.73e-05  |ddm|= 0.00287
+Dec 12 19:23:58 ******* HOMO = -0.271385264966  LUMO = 0.042328554263
+Dec 12 19:23:58 ******* cycle= 5 E= -0.867491032079714  delta_E= -6.16e-09  |g|= 7.72e-08  |ddm|= 0.000552
+Dec 12 19:23:58 ******* HOMO = -0.271385257678  LUMO = 0.0423285466037
+Dec 12 19:23:58 ******* cycle= 6 E= -0.867491032079719  delta_E= -4.66e-15  |g|= 2.15e-10  |ddm|= 5.07e-07
+Dec 12 19:23:58 ******* HOMO = -0.271385258283  LUMO = 0.0423285467784
+Dec 12 19:23:58 ******* Extra cycle  E= -0.867491032079719  delta_E= 2.22e-16  |g|= 2.29e-11  |ddm|= 2.16e-10
+Dec 12 19:23:58 ******* converged SCF energy = -0.867491032079719
+Dec 12 19:23:58 ####### 
+                ####### Pre-process, orbital localization and subspace partition
+                ####### 
+Dec 12 19:23:58   DEBUG   -------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG   val labels
+Dec 12 19:23:58   DEBUG   0 H 1s    
+Dec 12 19:23:58   DEBUG   1 H 1s    
+Dec 12 19:23:58   DEBUG   -------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG   -------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG   IAO virtuals:
+Dec 12 19:23:58   DEBUG   index   label
+Dec 12 19:23:58   DEBUG       1   0 H 2s    
+Dec 12 19:23:58   DEBUG       3   1 H 2s    
+Dec 12 19:23:58   DEBUG   -------------------------------------------------------------------------------
+Dec 12 19:23:58    INFO -----------------------------------------------------------
+Dec 12 19:23:58    INFO Impose the reality and time reversal symm of orbitals.
+Dec 12 19:23:58    INFO Maximal difference between k and -k orbitals: 0.00e+00
+Dec 12 19:23:58    INFO Imaginary part of orbitals: 0.00e+00
+Dec 12 19:23:58    INFO -----------------------------------------------------------
+Dec 12 19:23:58    INFO ncore: 0, nval: 2, nvirt: 2
+Dec 12 19:23:58   DEBUG core_idx : 
+Dec 12 19:23:58   DEBUG val_idx  : 0-1
+Dec 12 19:23:58   DEBUG virt_idx : 2-3
+Dec 12 19:23:58    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:58    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:58    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:58 ******* 
+                ******* 
+Dec 12 19:23:58 ******* ******** <class 'pyscf.pbc.df.rsdf_builder._RSNucBuilder'> ********
+Dec 12 19:23:58 ******* mesh = [35 35 11] (13475 PWs)
+Dec 12 19:23:58 ******* ke_cutoff = 15.35428177178112
+Dec 12 19:23:58 ******* omega = 0.4536862183710389
+Dec 12 19:23:58 ******* exclude_d_aux = False
+Dec 12 19:23:58 ******* exclude_dd_block = True
+Dec 12 19:23:58 ******* j2c_eig_always = False
+Dec 12 19:23:58 ******* has_long_range = True
+Dec 12 19:23:58    INFO set_Ham: set vj, vk
+Dec 12 19:23:58    INFO set_Ham: set veff, vhf
+Dec 12 19:23:58    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:58    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:58 ####### 
+                ####### DMET Iteration 0
+                ####### 
+Dec 12 19:23:58 ####### 
+                ####### solving mean-field problem
+                ####### 
+Dec 12 19:23:58 ******* Vcor =
+                ******* [[[0. 0. 0. 0.]
+                *******   [0. 0. 0. 0.]
+                *******   [0. 0. 0. 0.]
+                *******   [0. 0. 0. 0.]]
+                ******* 
+                *******  [[0. 0. 0. 0.]
+                *******   [0. 0. 0. 0.]
+                *******   [0. 0. 0. 0.]
+                *******   [0. 0. 0. 0.]]]
+Dec 12 19:23:58 ******* Mu (guess) =       0.000000000000
+Dec 12 19:23:58    INFO Restricted Hartree-Fock
+Dec 12 19:23:58 ******* Local density matrix (mean-field): 
+                ******* [[[ 5.0000e-01  3.3333e-01 -1.2124e-12 -1.5422e-12]
+                *******   [ 3.3333e-01  5.0000e-01 -1.5416e-12 -1.2133e-12]
+                *******   [-1.2124e-12 -1.5416e-12  4.8787e-24  4.2314e-24]
+                *******   [-1.5422e-12 -1.2133e-12  4.2314e-24  4.8829e-24]]]
+Dec 12 19:23:58 ******* Chemical potential (mean-field) = 0.0
+Dec 12 19:23:58 ******* Energy per cell (mean-field) =      -1.199571282368
+Dec 12 19:23:58 ******* Gap (mean-field) = 0.31371380506199076
+Dec 12 19:23:58 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:58 *******  ** Mulliken pop  **
+Dec 12 19:23:58 ******* pop of  0 H 1s            0.50000
+Dec 12 19:23:58 ******* pop of  0 H 2s            0.00000
+Dec 12 19:23:58 ******* pop of  1 H 1s            0.50000
+Dec 12 19:23:58 ******* pop of  1 H 2s            0.00000
+Dec 12 19:23:58 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:58 ******* charge of    0H =      0.50000
+Dec 12 19:23:58 ******* charge of    1H =      0.50000
+Dec 12 19:23:58    INFO Update DMET mean-field Hamiltonian.
+Dec 12 19:23:58    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:58    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:58    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:58    INFO set_Ham: set vj, vk
+Dec 12 19:23:58    INFO set_Ham: set veff, vhf
+Dec 12 19:23:58    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:58    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:58 ####### 
+                ####### constructing impurity problem
+                ####### 
+Dec 12 19:23:58 ******* Making embedding basis
+Dec 12 19:23:58   DEBUG imp_idx for bath : 0-1             [val  : 0-1] 
+Dec 12 19:23:58   DEBUG env_idx for bath : 2-11            [virt : 2-3] 
+Dec 12 19:23:58   DEBUG   Singular values:
+                  DEBUG   [0.3727 0.3727]
+Dec 12 19:23:58   DEBUG   Singular values discarded:
+                  DEBUG   []
+Dec 12 19:23:58   DEBUG Zero singular values number: 0
+Dec 12 19:23:58   DEBUG nimp : 4
+Dec 12 19:23:58   DEBUG nbath: 2
+Dec 12 19:23:58 ******* Constructing impurity Hamiltonian
+Dec 12 19:23:58    INFO Two-body part
+Dec 12 19:23:58    INFO Get ERI from Lpq in AO
+Dec 12 19:23:58   DEBUG   ERI contraction for kL:     1 / 2     
+Dec 12 19:23:58   DEBUG   ERI contraction for kL:     2 / 2     
+Dec 12 19:23:58   DEBUG   ERI restore
+Dec 12 19:23:58    INFO H2 memory allocated size = 0 MB
+Dec 12 19:23:58    INFO One-body part
+Dec 12 19:23:58   DEBUG   transform hcore
+Dec 12 19:23:58   DEBUG   transform ovlp
+Dec 12 19:23:58   DEBUG   transform fock
+Dec 12 19:23:58   DEBUG   Construct JK_emb
+Dec 12 19:23:58   DEBUG   Construct JK_core
+Dec 12 19:23:58 ####### 
+                ####### solving impurity problem
+                ####### 
+Dec 12 19:23:58   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:58    INFO FCI solver Run
+Dec 12 19:23:58   DEBUG   FCI solver: mean-field
+Dec 12 19:23:58 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:58 ******* 
+                ******* 
+Dec 12 19:23:58 ******* 
+                ******* 
+Dec 12 19:23:58 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:58 ******* method = SecondOrderRIHF
+Dec 12 19:23:58 ******* initial guess = minao
+Dec 12 19:23:58 ******* damping factor = 0
+Dec 12 19:23:58 ******* level_shift factor = 0
+Dec 12 19:23:58 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:58 ******* diis_start_cycle = 1
+Dec 12 19:23:58 ******* diis_space = 12
+Dec 12 19:23:58 ******* diis_damp = 0
+Dec 12 19:23:58 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:58 ******* SCF conv_tol_grad = None
+Dec 12 19:23:58 ******* SCF max_cycles = 200
+Dec 12 19:23:58 ******* direct_scf = False
+Dec 12 19:23:58 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:58 ******* max_memory 40000 MB (current use 216 MB)
+Dec 12 19:23:58 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:58 ******* SCF tol = 1e-13
+Dec 12 19:23:58 ******* conv_tol_grad = None
+Dec 12 19:23:58 ******* max. SCF cycles = 200
+Dec 12 19:23:58 ******* direct_scf = False
+Dec 12 19:23:58 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:58 ******* max_cycle_inner = 12
+Dec 12 19:23:58 ******* max_stepsize = 0.05
+Dec 12 19:23:58 ******* ah_start_tol = 1e+09
+Dec 12 19:23:58 ******* ah_level_shift = 0
+Dec 12 19:23:58 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:58 ******* ah_lindep = 1e-14
+Dec 12 19:23:58 ******* ah_start_cycle = 1
+Dec 12 19:23:58 ******* ah_max_cycle = 40
+Dec 12 19:23:58 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:58 ******* kf_interval = 4
+Dec 12 19:23:58 ******* kf_trust_region = 5
+Dec 12 19:23:58 ******* canonicalization = True
+Dec 12 19:23:58 ******* max_memory 40000 MB (current use 216 MB)
+Dec 12 19:23:58 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:58 *******   HOMO = -0.271385258274225  LUMO = 0.0697576751226272
+Dec 12 19:23:58 ******* Initial guess E= -2.04875744760368  |g|= 2.05173e-12
+Dec 12 19:23:58 ******* macro= 0  E= -2.04875744760368  delta_E= 0  |g|= 2.05174e-12  1 KF 2 JK
+Dec 12 19:23:58 ******* Canonicalize SCF orbitals
+Dec 12 19:23:58 ******* macro X = 1  E=-2.04875744760368  |g|= 2.05174e-12  total 2 KF 4 JK
+Dec 12 19:23:58 ******* converged SCF energy = -2.04875744760368
+Dec 12 19:23:58 ******* Hartree-Fock convergence: True
+Dec 12 19:23:58 ******* Hartree-Fock energy =      -2.048757447604
+Dec 12 19:23:58   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:58   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:58   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:58    INFO FCI solver converged: True
+Dec 12 19:23:58    INFO FCI total energy: -2.114448632645609
+Dec 12 19:23:58   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9926e-01  3.0438e-01 -9.6125e-03 -5.7701e-03]
+                  DEBUG     [ 3.0438e-01  4.9926e-01 -5.7701e-03 -9.6125e-03]
+                  DEBUG     [-9.6125e-03 -5.7701e-03  6.0466e-04  3.0387e-04]
+                  DEBUG     [-5.7701e-03 -9.6125e-03  3.0387e-04  6.0466e-04]]]
+Dec 12 19:23:58   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:58 ******* nelec =       0.499867826746 (target is       0.500000000000)
+Dec 12 19:23:58   DEBUG   dmu predictions:
+                  DEBUG       value      weight
+Dec 12 19:23:58    INFO adaptive chemical potential fitting not used
+Dec 12 19:23:58 ******* chemical potential fitting:
+                ******* finite difference dMu =       0.010000000000
+Dec 12 19:23:58   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:58    INFO FCI solver Run
+Dec 12 19:23:58   DEBUG   FCI solver: mean-field
+Dec 12 19:23:58 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:58 ******* 
+                ******* 
+Dec 12 19:23:58 ******* 
+                ******* 
+Dec 12 19:23:58 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:58 ******* method = SecondOrderRIHF
+Dec 12 19:23:58 ******* initial guess = minao
+Dec 12 19:23:58 ******* damping factor = 0
+Dec 12 19:23:58 ******* level_shift factor = 0
+Dec 12 19:23:58 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:58 ******* diis_start_cycle = 1
+Dec 12 19:23:58 ******* diis_space = 12
+Dec 12 19:23:58 ******* diis_damp = 0
+Dec 12 19:23:58 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:58 ******* SCF conv_tol_grad = None
+Dec 12 19:23:58 ******* SCF max_cycles = 200
+Dec 12 19:23:58 ******* direct_scf = False
+Dec 12 19:23:58 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:58 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:58 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:58 ******* SCF tol = 1e-13
+Dec 12 19:23:58 ******* conv_tol_grad = None
+Dec 12 19:23:58 ******* max. SCF cycles = 200
+Dec 12 19:23:58 ******* direct_scf = False
+Dec 12 19:23:58 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:58 ******* max_cycle_inner = 12
+Dec 12 19:23:58 ******* max_stepsize = 0.05
+Dec 12 19:23:58 ******* ah_start_tol = 1e+09
+Dec 12 19:23:58 ******* ah_level_shift = 0
+Dec 12 19:23:58 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:58 ******* ah_lindep = 1e-14
+Dec 12 19:23:58 ******* ah_start_cycle = 1
+Dec 12 19:23:58 ******* ah_max_cycle = 40
+Dec 12 19:23:58 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:58 ******* kf_interval = 4
+Dec 12 19:23:58 ******* kf_trust_region = 5
+Dec 12 19:23:58 ******* canonicalization = True
+Dec 12 19:23:58 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:58 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:58 *******   HOMO = -0.273083636750465  LUMO = 0.0680858208389699
+Dec 12 19:23:58 ******* Initial guess E= -2.06883354429214  |g|= 0.00475578
+Dec 12 19:23:58 ******* macro= 0  E= -2.0688510228374  delta_E= -1.74785e-05  |g|= 0.00475578  1 KF 4 JK
+Dec 12 19:23:58 ******* macro= 1  E= -2.06885102293436  delta_E= -9.69615e-11  |g|= 8.10743e-06  1 KF 4 JK
+Dec 12 19:23:58 ******* macro= 2  E= -2.06885102293436  delta_E= 0  |g|= 2.21109e-08  1 KF 2 JK
+Dec 12 19:23:58 ******* Canonicalize SCF orbitals
+Dec 12 19:23:58 ******* macro X = 3  E=-2.06885102293436  |g|= 2.21109e-08  total 4 KF 14 JK
+Dec 12 19:23:58 ******* converged SCF energy = -2.06885102293436
+Dec 12 19:23:58 ******* Hartree-Fock convergence: True
+Dec 12 19:23:58 ******* Hartree-Fock energy =      -2.068851022934
+Dec 12 19:23:58   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:58   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:58   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:58    INFO FCI solver converged: True
+Dec 12 19:23:58    INFO FCI total energy: -2.134518940733732
+Dec 12 19:23:58   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 5.0304e-01  3.0485e-01 -9.3163e-03 -5.5848e-03]
+                  DEBUG     [ 3.0485e-01  5.0304e-01 -5.5848e-03 -9.3163e-03]
+                  DEBUG     [-9.3163e-03 -5.5848e-03  6.0563e-04  3.0802e-04]
+                  DEBUG     [-5.5848e-03 -9.3163e-03  3.0802e-04  6.0563e-04]]]
+Dec 12 19:23:58   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:58 ******* nelec =       0.503646490288 (target is       0.500000000000)
+Dec 12 19:23:58    INFO dMu =       0.000000000000 nelec =       0.499867826746
+Dec 12 19:23:58    INFO dMu =       0.010000000000 nelec =       0.503646490288
+Dec 12 19:23:58 ******* extrapolated to dMu =       0.000349788364
+Dec 12 19:23:58   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:58    INFO FCI solver Run
+Dec 12 19:23:58   DEBUG   FCI solver: mean-field
+Dec 12 19:23:58 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:58 ******* 
+                ******* 
+Dec 12 19:23:58 ******* 
+                ******* 
+Dec 12 19:23:58 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:58 ******* method = SecondOrderRIHF
+Dec 12 19:23:58 ******* initial guess = minao
+Dec 12 19:23:58 ******* damping factor = 0
+Dec 12 19:23:58 ******* level_shift factor = 0
+Dec 12 19:23:58 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:58 ******* diis_start_cycle = 1
+Dec 12 19:23:58 ******* diis_space = 12
+Dec 12 19:23:58 ******* diis_damp = 0
+Dec 12 19:23:58 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:58 ******* SCF conv_tol_grad = None
+Dec 12 19:23:58 ******* SCF max_cycles = 200
+Dec 12 19:23:58 ******* direct_scf = False
+Dec 12 19:23:58 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:58 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:58 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:58 ******* SCF tol = 1e-13
+Dec 12 19:23:58 ******* conv_tol_grad = None
+Dec 12 19:23:58 ******* max. SCF cycles = 200
+Dec 12 19:23:58 ******* direct_scf = False
+Dec 12 19:23:58 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:58 ******* max_cycle_inner = 12
+Dec 12 19:23:58 ******* max_stepsize = 0.05
+Dec 12 19:23:58 ******* ah_start_tol = 1e+09
+Dec 12 19:23:58 ******* ah_level_shift = 0
+Dec 12 19:23:58 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:58 ******* ah_lindep = 1e-14
+Dec 12 19:23:58 ******* ah_start_cycle = 1
+Dec 12 19:23:58 ******* ah_max_cycle = 40
+Dec 12 19:23:58 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:58 ******* kf_interval = 4
+Dec 12 19:23:58 ******* kf_trust_region = 5
+Dec 12 19:23:58 ******* canonicalization = True
+Dec 12 19:23:58 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:58 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:58 *******   HOMO = -0.271443594566903  LUMO = 0.0696980272387313
+Dec 12 19:23:58 ******* Initial guess E= -2.04945711733988  |g|= 0.000166933
+Dec 12 19:23:58 ******* macro= 0  E= -2.049457138914  delta_E= -2.15741e-08  |g|= 0.000166933  1 KF 4 JK
+Dec 12 19:23:58 ******* macro= 1  E= -2.049457138914  delta_E= -4.44089e-16  |g|= 1.04626e-08  1 KF 2 JK
+Dec 12 19:23:58 ******* Canonicalize SCF orbitals
+Dec 12 19:23:58 ******* macro X = 2  E=-2.049457138914  |g|= 1.04626e-08  total 3 KF 9 JK
+Dec 12 19:23:58 ******* converged SCF energy = -2.049457138914
+Dec 12 19:23:58 ******* Hartree-Fock convergence: True
+Dec 12 19:23:58 ******* Hartree-Fock energy =      -2.049457138914
+Dec 12 19:23:58   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:58   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:58   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:58    INFO FCI solver converged: True
+Dec 12 19:23:58    INFO FCI total energy: -2.1151481170030735
+Dec 12 19:23:58   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9940e-01  3.0440e-01 -9.6023e-03 -5.7636e-03]
+                  DEBUG     [ 3.0440e-01  4.9940e-01 -5.7636e-03 -9.6023e-03]
+                  DEBUG     [-9.6023e-03 -5.7636e-03  6.0468e-04  3.0400e-04]
+                  DEBUG     [-5.7636e-03 -9.6023e-03  3.0400e-04  6.0468e-04]]]
+Dec 12 19:23:58   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:58 ******* nelec =       0.500000134658 (target is       0.500000000000)
+Dec 12 19:23:58    INFO saving chemical potential fitting history to ./frecord
+Dec 12 19:23:58   DEBUG E0 =       0.000000000000, E1 =      -1.690822684731, E2 =       0.753301956152, E =      -0.937520728579
+Dec 12 19:23:58   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9940e-01  3.0440e-01 -9.6023e-03 -5.7636e-03]
+                  DEBUG     [ 3.0440e-01  4.9940e-01 -5.7636e-03 -9.6023e-03]
+                  DEBUG     [-9.6023e-03 -5.7636e-03  6.0468e-04  3.0400e-04]
+                  DEBUG     [-5.7636e-03 -9.6023e-03  3.0400e-04  6.0468e-04]]]
+Dec 12 19:23:58 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:58 *******  ** Mulliken pop  **
+Dec 12 19:23:58 ******* pop of  0 H 1s            0.49940
+Dec 12 19:23:58 ******* pop of  0 H 2s            0.00060
+Dec 12 19:23:58 ******* pop of  1 H 1s            0.49940
+Dec 12 19:23:58 ******* pop of  1 H 2s            0.00060
+Dec 12 19:23:58 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:58 ******* charge of    0H =      0.50000
+Dec 12 19:23:58 ******* charge of    1H =      0.50000
+Dec 12 19:23:58   DEBUG Construct Heff for DMET.
+Dec 12 19:23:58   DEBUG   imp_idx: 0-3
+Dec 12 19:23:58   DEBUG   env_idx: 4-5
+Dec 12 19:23:58    INFO FCI solver Run DMET Hamiltonian.
+Dec 12 19:23:58   DEBUG ao2mo for DMET Hamiltonian.
+Dec 12 19:23:58   DEBUG   FCI solver: solve rdm2
+Dec 12 19:23:58   DEBUG run DMET Hamiltonian:
+                  DEBUG E0 =       0.000000000000, E1 =      -1.690822684731, E2 =       0.447451270571, E =      -1.243371414160
+Dec 12 19:23:58 ******* Local density matrix (impurity):
+Dec 12 19:23:58 ******* [[ 4.9940e-01  3.0440e-01 -9.6023e-03 -5.7636e-03]
+                *******  [ 3.0440e-01  4.9940e-01 -5.7636e-03 -9.6023e-03]
+                *******  [-9.6023e-03 -5.7636e-03  6.0468e-04  3.0400e-04]
+                *******  [-5.7636e-03 -9.6023e-03  3.0400e-04  6.0468e-04]]
+Dec 12 19:23:58 ******* nelec per cell (impurity) =       2.000000538633
+Dec 12 19:23:58 ******* Energy per cell (impurity) =      -1.243371414160
+Dec 12 19:23:58 ******* last_dmu =       0.000349788364
+Dec 12 19:23:58 ******* E(DMET) =      -1.243371414160
+Dec 12 19:23:58 ####### 
+                ####### fitting correlation potential
+                ####### 
+Dec 12 19:23:58 ******* Using two-step vcor fitting
+Dec 12 19:23:58    INFO Impurity model stage  max 500 steps
+Dec 12 19:23:58    INFO impurity fitting? False
+Dec 12 19:23:58   DEBUG   imp_idx: 0-5
+Dec 12 19:23:58    INFO det (diagonal fitting)? False
+Dec 12 19:23:58   DEBUG   det_idx: 
+Dec 12 19:23:58    INFO Using analytic gradient for 0 T
+Dec 12 19:23:58    INFO CIAH used in minimizer
+Dec 12 19:23:58   DEBUG CIAH: CG stage. num_cg_steps = 10
+Dec 12 19:23:58   DEBUG   Iter           Value               Grad                 Step           Step relative
+                  DEBUG ---------------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG    0       0.103363381826       0.278962029308       0.005202115754       4.466e-02
+Dec 12 19:23:58   DEBUG    1       0.101259780281       0.019936646039       0.014155242073       4.147e-02
+Dec 12 19:23:58   DEBUG    2       0.101224122458       0.060498723975       0.001077144879       5.403e-02
+Dec 12 19:23:58   DEBUG    3       0.100930871773       0.016842289249       0.011498311784       1.252e-01
+Dec 12 19:23:58   DEBUG    4       0.100876046116       0.047709997349       0.003208033891       1.470e-01
+Dec 12 19:23:58   DEBUG    5       0.100858919947       0.002111983730       0.001070219589       1.469e-02
+Dec 12 19:23:58   DEBUG    6       0.100857750653       0.003551712873       0.000421272463       2.000e-01
+Dec 12 19:23:58   DEBUG    7       0.100857576884       0.001884629709       0.000068375020       1.809e-02
+Dec 12 19:23:58   DEBUG    8       0.100857185237       0.005741566327       0.000395087935       1.346e-01
+Dec 12 19:23:58   DEBUG    9       0.100856913586       0.000995153368       0.000170680263       1.515e-02
+Dec 12 19:23:58    INFO Warning: Maximum number of iterations has been exceeded.
+Dec 12 19:23:58    INFO          Current function value: 0.100857
+Dec 12 19:23:58    INFO          Iterations: 10
+Dec 12 19:23:58    INFO          Function evaluations: 96
+Dec 12 19:23:58    INFO          Gradient evaluations: 11
+Dec 12 19:23:58   DEBUG CIAH: max_stepsize: 5.00e-03
+Dec 12 19:23:58   DEBUG CIAH: ah_trust_region: 2.00e+00
+Dec 12 19:23:58   DEBUG   Iter           Value               Grad                 Step             
+                  DEBUG ----------------------------------------------------------------------------------
+Dec 12 19:23:58   DEBUG    0       0.100856658473       0.000995153368       0.000264483528 
+Dec 12 19:23:58   DEBUG    1       0.100854358685       0.002038936465       0.036520723749 
+Dec 12 19:23:58   DEBUG    2       0.100851741660       0.001877319598       0.040000000000 
+Dec 12 19:23:58   DEBUG    3       0.100849425226       0.001709843644       0.035338751232 
+Dec 12 19:23:58   DEBUG    4       0.100846839157       0.001573378718       0.040000000000 
+Dec 12 19:23:58   DEBUG    5       0.100844268842       0.001432002855       0.040000000000 
+Dec 12 19:23:58   DEBUG    6       0.100841717945       0.001302656304       0.040000000000 
+Dec 12 19:23:58   DEBUG    7       0.100839182271       0.001184584336       0.040000000000 
+Dec 12 19:23:58   DEBUG    8       0.100836665480       0.001076451618       0.040000000000 
+Dec 12 19:23:58   DEBUG    9       0.100834169487       0.000977643526       0.040000000000 
+Dec 12 19:23:58   DEBUG   10       0.100831692768       0.000887490554       0.040000000000 
+Dec 12 19:23:58   DEBUG   11       0.100829236568       0.000805126376       0.040000000000 
+Dec 12 19:23:58   DEBUG   12       0.100826798080       0.000729930032       0.040000000000 
+Dec 12 19:23:58   DEBUG   13       0.100824661480       0.000661042726       0.034990559699 
+Dec 12 19:23:58   DEBUG   14       0.100822263660       0.000605903766       0.040000000000 
+Dec 12 19:23:58   DEBUG   15       0.100820006072       0.000547973565       0.037766917794 
+Dec 12 19:23:58   DEBUG   16       0.100817661811       0.000498020601       0.040000000000 
+Dec 12 19:23:58   DEBUG   17       0.100815556531       0.000450019263       0.035897180829 
+Dec 12 19:23:58   DEBUG   18       0.100813254336       0.000410396375       0.040000000000 
+Dec 12 19:23:58   DEBUG   19       0.100810983818       0.000369964097       0.039999602435 
+Dec 12 19:23:58   DEBUG   20       0.100808744757       0.000333503470       0.039998147973 
+Dec 12 19:23:58   DEBUG   21       0.100806526602       0.000300340784       0.039998028730 
+Dec 12 19:23:58   DEBUG   22       0.100804335758       0.000269999371       0.039998064595 
+Dec 12 19:23:58   DEBUG   23       0.100802184590       0.000242396657       0.040000000000 
+Dec 12 19:23:58   DEBUG   24       0.100800051440       0.000217646665       0.039998512374 
+Dec 12 19:23:58   DEBUG   25       0.100798171080       0.000194910974       0.035310033200 
+Dec 12 19:23:58   DEBUG   26       0.100796093648       0.000176531649       0.039999438333 
+Dec 12 19:23:58   DEBUG   27       0.100794053768       0.000157670182       0.040000000000 
+Dec 12 19:23:58   DEBUG   28       0.100792039736       0.000140741288       0.039999808320 
+Dec 12 19:23:58   DEBUG   29       0.100790061191       0.000125318786       0.040000000000 
+Dec 12 19:23:58   DEBUG   30       0.100788110294       0.000111795050       0.039999599437 
+Dec 12 19:23:58   DEBUG   31       0.100786195514       0.000099341406       0.040000000000 
+Dec 12 19:23:58    INFO Minimizer converge pattern: 3 
+Dec 12 19:23:58    INFO Current function value:      0.10078620
+Dec 12 19:23:58    INFO Norm of gradients: 9.934140626345855e-05
+Dec 12 19:23:58    INFO Norm diff of x:      1.21573856
+Dec 12 19:23:58    INFO Old result used
+Dec 12 19:23:58   DEBUG   rdm1 target:
+                  DEBUG   [[[ 4.9940e-01  3.0440e-01 -9.6023e-03 -5.7636e-03  3.3404e-01  7.4972e-08]
+                  DEBUG     [ 3.0440e-01  4.9940e-01 -5.7636e-03 -9.6023e-03  7.4972e-08  3.3404e-01]
+                  DEBUG     [-9.6023e-03 -5.7636e-03  6.0468e-04  3.0400e-04 -7.0449e-03  1.1077e-03]
+                  DEBUG     [-5.7636e-03 -9.6023e-03  3.0400e-04  6.0468e-04  1.1077e-03 -7.0449e-03]
+                  DEBUG     [ 3.3404e-01  7.4972e-08 -7.0449e-03  1.1077e-03  5.0000e-01 -2.9765e-01]
+                  DEBUG     [ 7.4972e-08  3.3404e-01  1.1077e-03 -7.0449e-03 -2.9765e-01  5.0000e-01]]]
+Dec 12 19:23:58   DEBUG   rdm1 fitted:
+                  DEBUG   [[[ 4.9847e-01  3.3471e-01 -9.7815e-03 -5.9179e-03  3.7126e-01  1.2213e-03]
+                  DEBUG     [ 3.3471e-01  4.9847e-01 -5.9190e-03 -9.7811e-03  1.2213e-03  3.7126e-01]
+                  DEBUG     [-9.7815e-03 -5.9190e-03  1.9348e-04  1.0236e-04 -7.8735e-03  8.5439e-04]
+                  DEBUG     [-5.9179e-03 -9.7811e-03  1.0236e-04  1.9347e-04  8.5551e-04 -7.8739e-03]
+                  DEBUG     [ 3.7126e-01  1.2213e-03 -7.8735e-03  8.5551e-04  5.0134e-01 -3.3481e-01]
+                  DEBUG     [ 1.2213e-03  3.7126e-01  8.5439e-04 -7.8739e-03 -3.3481e-01  5.0133e-01]]]
+Dec 12 19:23:58 ******* residue (begin) =       0.104408638015
+Dec 12 19:23:58    INFO residue (end)   =       0.100786195514
+Dec 12 19:23:58 ******* residue (begin) =       0.104408638015
+Dec 12 19:23:58 ******* residue (end)   =       0.100786195514
+Dec 12 19:23:58 ******* trace of vcor: [5.5143e-06 5.5143e-06]
+Dec 12 19:23:58 ####### 
+                ####### DMET Progress
+                ####### 
+Dec 12 19:23:58 *******   Iter         Energy                 dE                RdmErr                Nelec                 dVcor      DIIS
+Dec 12 19:23:58 *******    0      -1.243371414160          -1.243e+00       0.100786195514       0.500000134658          2.47023e-01   0  0
+Dec 12 19:23:58 
+Dec 12 19:23:58 ####### 
+                ####### DMET Iteration 1
+                ####### 
+Dec 12 19:23:58 ####### 
+                ####### solving mean-field problem
+                ####### 
+Dec 12 19:23:58 ******* Vcor =
+                ******* [[[-1.2155 -0.0014  0.0855 -0.0182]
+                *******   [-0.0014 -1.2155 -0.0182  0.0855]
+                *******   [ 0.0855 -0.0182  1.2157 -0.4209]
+                *******   [-0.0182  0.0855 -0.4209  1.2152]]
+                ******* 
+                *******  [[-1.2155 -0.0014  0.0855 -0.0182]
+                *******   [-0.0014 -1.2155 -0.0182  0.0855]
+                *******   [ 0.0855 -0.0182  1.2157 -0.4209]
+                *******   [-0.0182  0.0855 -0.4209  1.2152]]]
+Dec 12 19:23:58 ******* Mu (guess) =       0.000000000000
+Dec 12 19:23:58    INFO Restricted Hartree-Fock
+Dec 12 19:23:58 ******* Local density matrix (mean-field): 
+                ******* [[[ 4.9980e-01  3.3510e-01 -9.8144e-03 -5.8594e-03]
+                *******   [ 3.3510e-01  4.9981e-01 -5.8606e-03 -9.8140e-03]
+                *******   [-9.8144e-03 -5.8606e-03  1.9462e-04  9.9684e-05]
+                *******   [-5.8594e-03 -9.8140e-03  9.9684e-05  1.9461e-04]]]
+Dec 12 19:23:58 ******* Chemical potential (mean-field) = -1.3157842797196762
+Dec 12 19:23:58 ******* Energy per cell (mean-field) =      -2.421510201940
+Dec 12 19:23:58 ******* Gap (mean-field) = 0.3467614917722637
+Dec 12 19:23:58 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:58 *******  ** Mulliken pop  **
+Dec 12 19:23:58 ******* pop of  0 H 1s            0.49980
+Dec 12 19:23:58 ******* pop of  0 H 2s            0.00019
+Dec 12 19:23:58 ******* pop of  1 H 1s            0.49981
+Dec 12 19:23:58 ******* pop of  1 H 2s            0.00019
+Dec 12 19:23:58 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:58 ******* charge of    0H =      0.50000
+Dec 12 19:23:58 ******* charge of    1H =      0.50000
+Dec 12 19:23:58    INFO Update DMET mean-field Hamiltonian.
+Dec 12 19:23:58    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:58    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:58    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:58    INFO set_Ham: set vj, vk
+Dec 12 19:23:59    INFO set_Ham: set veff, vhf
+Dec 12 19:23:59    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:59    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:59 ####### 
+                ####### constructing impurity problem
+                ####### 
+Dec 12 19:23:59 ******* Making embedding basis
+Dec 12 19:23:59   DEBUG imp_idx for bath : 0-1             [val  : 0-1] 
+Dec 12 19:23:59   DEBUG env_idx for bath : 2-11            [virt : 2-3] 
+Dec 12 19:23:59   DEBUG   Singular values:
+                  DEBUG   [0.3713 0.3709]
+Dec 12 19:23:59   DEBUG   Singular values discarded:
+                  DEBUG   []
+Dec 12 19:23:59   DEBUG Zero singular values number: 0
+Dec 12 19:23:59   DEBUG nimp : 4
+Dec 12 19:23:59   DEBUG nbath: 2
+Dec 12 19:23:59 ******* Constructing impurity Hamiltonian
+Dec 12 19:23:59    INFO Two-body part
+Dec 12 19:23:59    INFO Get ERI from Lpq in AO
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     1 / 2     
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     2 / 2     
+Dec 12 19:23:59   DEBUG   ERI restore
+Dec 12 19:23:59    INFO H2 memory allocated size = 0 MB
+Dec 12 19:23:59    INFO One-body part
+Dec 12 19:23:59   DEBUG   transform hcore
+Dec 12 19:23:59   DEBUG   transform ovlp
+Dec 12 19:23:59   DEBUG   transform fock
+Dec 12 19:23:59   DEBUG   Construct JK_emb
+Dec 12 19:23:59   DEBUG   Construct JK_core
+Dec 12 19:23:59 ####### 
+                ####### solving impurity problem
+                ####### 
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.266325335482096  LUMO = 0.0831483839882841
+Dec 12 19:23:59 ******* Initial guess E= -2.04351644775707  |g|= 0.00507325
+Dec 12 19:23:59 ******* macro= 0  E= -2.04352525820425  delta_E= -8.81045e-06  |g|= 5.28567e-06  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.04352525820425  delta_E= 0  |g|= 1.93531e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.04352525820425  |g|= 1.93531e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.04352525820425
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.043525258204
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.1100362149594294
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 5.0142e-01  3.0597e-01 -9.4021e-03 -5.3760e-03]
+                  DEBUG     [ 3.0597e-01  5.0142e-01 -5.3760e-03 -9.4021e-03]
+                  DEBUG     [-9.4021e-03 -5.3760e-03  6.0695e-04  2.9594e-04]
+                  DEBUG     [-5.3760e-03 -9.4021e-03  2.9594e-04  6.0695e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.502028122712 (target is       0.500000000000)
+Dec 12 19:23:59   DEBUG   dmu predictions:
+                  DEBUG       value      weight
+Dec 12 19:23:59   DEBUG    -0.005365   0.997384
+Dec 12 19:23:59    INFO adaptive chemical potential fitting, dmu =      -0.005365072252
+Dec 12 19:23:59 ******* chemical potential fitting:
+                ******* finite difference dMu =      -0.005365072252
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265432249280568  LUMO = 0.0840491417143937
+Dec 12 19:23:59 ******* Initial guess E= -2.03274787973602  |g|= 0.00470034
+Dec 12 19:23:59 ******* macro= 0  E= -2.03275821195998  delta_E= -1.03322e-05  |g|= 1.16607e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03275821195998  delta_E= -8.88178e-16  |g|= 6.60668e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03275821195998  |g|= 6.60668e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03275821195998
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032758211960
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0992838917718952
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9943e-01  3.0571e-01 -9.5565e-03 -5.4755e-03]
+                  DEBUG     [ 3.0571e-01  4.9943e-01 -5.4755e-03 -9.5565e-03]
+                  DEBUG     [-9.5565e-03 -5.4755e-03  6.0652e-04  2.9349e-04]
+                  DEBUG     [-5.4755e-03 -9.5565e-03  2.9349e-04  6.0652e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.500038511322 (target is       0.500000000000)
+Dec 12 19:23:59    INFO dMu =       0.000000000000 nelec =       0.502028122712
+Dec 12 19:23:59    INFO dMu =      -0.005365072252 nelec =       0.500038511322
+Dec 12 19:23:59 ******* extrapolated to dMu =      -0.005468919678
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265415137738348  LUMO = 0.0840667715905053
+Dec 12 19:23:59 ******* Initial guess E= -2.03253986618376  |g|= 0.00470645
+Dec 12 19:23:59 ******* macro= 0  E= -2.03255032536219  delta_E= -1.04592e-05  |g|= 1.16485e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03255032536219  delta_E= 8.88178e-16  |g|= 6.68231e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03255032536219  |g|= 6.68231e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03255032536219
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032550325362
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0990761889242355
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0570e-01 -9.5594e-03 -5.4774e-03]
+                  DEBUG     [ 3.0570e-01  4.9939e-01 -5.4774e-03 -9.5594e-03]
+                  DEBUG     [-9.5594e-03 -5.4774e-03  6.0651e-04  2.9345e-04]
+                  DEBUG     [-5.4774e-03 -9.5594e-03  2.9345e-04  6.0651e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.499999978845 (target is       0.500000000000)
+Dec 12 19:23:59    INFO saving chemical potential fitting history to ./frecord
+Dec 12 19:23:59   DEBUG E0 =       0.000000000000, E1 =      -1.691948010791, E2 =       0.757820608535, E =      -0.934127402256
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0570e-01 -9.5594e-03 -5.4774e-03]
+                  DEBUG     [ 3.0570e-01  4.9939e-01 -5.4774e-03 -9.5594e-03]
+                  DEBUG     [-9.5594e-03 -5.4774e-03  6.0651e-04  2.9345e-04]
+                  DEBUG     [-5.4774e-03 -9.5594e-03  2.9345e-04  6.0651e-04]]]
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00061
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00061
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59   DEBUG Construct Heff for DMET.
+Dec 12 19:23:59   DEBUG   imp_idx: 0-3
+Dec 12 19:23:59   DEBUG   env_idx: 4-5
+Dec 12 19:23:59    INFO FCI solver Run DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG ao2mo for DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm2
+Dec 12 19:23:59   DEBUG run DMET Hamiltonian:
+                  DEBUG E0 =       0.000000000000, E1 =      -1.691948010791, E2 =       0.448792918645, E =      -1.243155092146
+Dec 12 19:23:59 ******* Local density matrix (impurity):
+Dec 12 19:23:59 ******* [[ 4.9939e-01  3.0570e-01 -9.5594e-03 -5.4774e-03]
+                *******  [ 3.0570e-01  4.9939e-01 -5.4774e-03 -9.5594e-03]
+                *******  [-9.5594e-03 -5.4774e-03  6.0651e-04  2.9345e-04]
+                *******  [-5.4774e-03 -9.5594e-03  2.9345e-04  6.0651e-04]]
+Dec 12 19:23:59 ******* nelec per cell (impurity) =       1.999999915380
+Dec 12 19:23:59 ******* Energy per cell (impurity) =      -1.243155092146
+Dec 12 19:23:59 ******* last_dmu =      -0.005119131315
+Dec 12 19:23:59 ******* E(DMET) =      -1.243155092146
+Dec 12 19:23:59 ####### 
+                ####### fitting correlation potential
+                ####### 
+Dec 12 19:23:59 ******* Using two-step vcor fitting
+Dec 12 19:23:59    INFO Impurity model stage  max 500 steps
+Dec 12 19:23:59    INFO impurity fitting? False
+Dec 12 19:23:59   DEBUG   imp_idx: 0-5
+Dec 12 19:23:59    INFO det (diagonal fitting)? False
+Dec 12 19:23:59   DEBUG   det_idx: 
+Dec 12 19:23:59    INFO Using analytic gradient for 0 T
+Dec 12 19:23:59    INFO CIAH used in minimizer
+Dec 12 19:23:59   DEBUG CIAH: CG stage. num_cg_steps = 10
+Dec 12 19:23:59   DEBUG   Iter           Value               Grad                 Step           Step relative
+                  DEBUG ---------------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG    0       0.100948675215       0.001929901072       0.000190858707       1.232e-02
+Dec 12 19:23:59   DEBUG    1       0.100944760326       0.000832806923       0.001019556548       5.062e-01
+Dec 12 19:23:59   DEBUG    2       0.100944730030       0.001024512379       0.000020176335       2.423e-02
+Dec 12 19:23:59   DEBUG CG: dy (   3.02954487191e-08) <           1e-07 reached.
+Dec 12 19:23:59    INFO Optimization terminated successfully.
+Dec 12 19:23:59    INFO          Current function value: 0.100945
+Dec 12 19:23:59    INFO          Iterations: 3
+Dec 12 19:23:59    INFO          Function evaluations: 43
+Dec 12 19:23:59    INFO          Gradient evaluations: 4
+Dec 12 19:23:59    INFO Minimizer converge pattern: 3 
+Dec 12 19:23:59    INFO Current function value:      0.10094473
+Dec 12 19:23:59    INFO Norm of gradients: 0.0010245123786684824
+Dec 12 19:23:59    INFO Norm diff of x:      0.00106261
+Dec 12 19:23:59    INFO Old result used
+Dec 12 19:23:59   DEBUG   rdm1 target:
+                  DEBUG   [[[ 4.9939e-01  3.0570e-01 -9.5594e-03 -5.4774e-03  2.3542e-01 -2.3531e-01]
+                  DEBUG     [ 3.0570e-01  4.9939e-01 -5.4774e-03 -9.5594e-03  2.3542e-01  2.3531e-01]
+                  DEBUG     [-9.5594e-03 -5.4774e-03  6.0651e-04  2.9345e-04 -4.1016e-03  6.1800e-03]
+                  DEBUG     [-5.4774e-03 -9.5594e-03  2.9345e-04  6.0651e-04 -4.1016e-03 -6.1799e-03]
+                  DEBUG     [ 2.3542e-01  2.3542e-01 -4.1016e-03 -4.1016e-03  2.0133e-01  9.8960e-07]
+                  DEBUG     [-2.3531e-01  2.3531e-01  6.1800e-03 -6.1799e-03  9.8960e-07  7.9867e-01]]]
+Dec 12 19:23:59   DEBUG   rdm1 fitted:
+                  DEBUG   [[[ 4.9986e-01  3.3596e-01 -9.8652e-03 -5.8314e-03  2.6172e-01 -2.6173e-01]
+                  DEBUG     [ 3.3596e-01  4.9981e-01 -5.8318e-03 -9.8651e-03  2.6172e-01  2.6172e-01]
+                  DEBUG     [-9.8652e-03 -5.8318e-03  1.9703e-04  9.7756e-05 -4.9151e-03  6.4413e-03]
+                  DEBUG     [-5.8314e-03 -9.8651e-03  9.7756e-05  1.9705e-04 -4.9154e-03 -6.4430e-03]
+                  DEBUG     [ 2.6172e-01  2.6172e-01 -4.9151e-03 -4.9154e-03  1.6391e-01  2.7506e-05]
+                  DEBUG     [-2.6173e-01  2.6172e-01  6.4413e-03 -6.4430e-03  2.7506e-05  8.3603e-01]]]
+Dec 12 19:23:59 ******* residue (begin) =       0.100950221099
+Dec 12 19:23:59    INFO residue (end)   =       0.100944730030
+Dec 12 19:23:59 ******* residue (begin) =       0.100950221099
+Dec 12 19:23:59 ******* residue (end)   =       0.100944730030
+Dec 12 19:23:59 ******* trace of vcor: [5.5143e-06 5.5143e-06]
+Dec 12 19:23:59 ####### 
+                ####### DMET Progress
+                ####### 
+Dec 12 19:23:59 *******   Iter         Energy                 dE                RdmErr                Nelec                 dVcor      DIIS
+Dec 12 19:23:59 *******    0      -1.243371414160          -1.243e+00       0.100786195514       0.500000134658          2.47023e-01   0  0
+Dec 12 19:23:59 *******    1      -1.243155092146           2.163e-04       0.100944730030       0.499999978845          1.82879e-04   0  0
+Dec 12 19:23:59 
+Dec 12 19:23:59 ####### 
+                ####### DMET Iteration 2
+                ####### 
+Dec 12 19:23:59 ####### 
+                ####### solving mean-field problem
+                ####### 
+Dec 12 19:23:59 ******* Vcor =
+                ******* [[[-1.2155 -0.0016  0.0847 -0.0193]
+                *******   [-0.0016 -1.2155 -0.0193  0.0847]
+                *******   [ 0.0847 -0.0193  1.2158 -0.4209]
+                *******   [-0.0193  0.0847 -0.4209  1.2152]]
+                ******* 
+                *******  [[-1.2155 -0.0016  0.0847 -0.0193]
+                *******   [-0.0016 -1.2155 -0.0193  0.0847]
+                *******   [ 0.0847 -0.0193  1.2158 -0.4209]
+                *******   [-0.0193  0.0847 -0.4209  1.2152]]]
+Dec 12 19:23:59 ******* Mu (guess) =      -1.315784279720
+Dec 12 19:23:59    INFO Restricted Hartree-Fock
+Dec 12 19:23:59 ******* Local density matrix (mean-field): 
+                ******* [[[ 4.9983e-01  3.3622e-01 -9.8652e-03 -5.8299e-03]
+                *******   [ 3.3622e-01  4.9978e-01 -5.8302e-03 -9.8651e-03]
+                *******   [-9.8652e-03 -5.8302e-03  1.9709e-04  9.7562e-05]
+                *******   [-5.8299e-03 -9.8651e-03  9.7562e-05  1.9711e-04]]]
+Dec 12 19:23:59 ******* Chemical potential (mean-field) = -1.3157842797196762
+Dec 12 19:23:59 ******* Energy per cell (mean-field) =      -2.417054350058
+Dec 12 19:23:59 ******* Gap (mean-field) = 0.3474744851327962
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49983
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00020
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49978
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00020
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.49998
+Dec 12 19:23:59 ******* charge of    1H =      0.50002
+Dec 12 19:23:59    INFO Update DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:59    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:59    INFO set_Ham: set vj, vk
+Dec 12 19:23:59    INFO set_Ham: set veff, vhf
+Dec 12 19:23:59    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:59    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:59 ####### 
+                ####### constructing impurity problem
+                ####### 
+Dec 12 19:23:59 ******* Making embedding basis
+Dec 12 19:23:59   DEBUG imp_idx for bath : 0-1             [val  : 0-1] 
+Dec 12 19:23:59   DEBUG env_idx for bath : 2-11            [virt : 2-3] 
+Dec 12 19:23:59   DEBUG   Singular values:
+                  DEBUG   [0.3703 0.3699]
+Dec 12 19:23:59   DEBUG   Singular values discarded:
+                  DEBUG   []
+Dec 12 19:23:59   DEBUG Zero singular values number: 0
+Dec 12 19:23:59   DEBUG nimp : 4
+Dec 12 19:23:59   DEBUG nbath: 2
+Dec 12 19:23:59 ******* Constructing impurity Hamiltonian
+Dec 12 19:23:59    INFO Two-body part
+Dec 12 19:23:59    INFO Get ERI from Lpq in AO
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     1 / 2     
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     2 / 2     
+Dec 12 19:23:59   DEBUG   ERI restore
+Dec 12 19:23:59    INFO H2 memory allocated size = 0 MB
+Dec 12 19:23:59    INFO One-body part
+Dec 12 19:23:59   DEBUG   transform hcore
+Dec 12 19:23:59   DEBUG   transform ovlp
+Dec 12 19:23:59   DEBUG   transform fock
+Dec 12 19:23:59   DEBUG   Construct JK_emb
+Dec 12 19:23:59   DEBUG   Construct JK_core
+Dec 12 19:23:59 ####### 
+                ####### solving impurity problem
+                ####### 
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265392876325079  LUMO = 0.0843748723251458
+Dec 12 19:23:59 ******* Initial guess E= -2.03205481699398  |g|= 0.00473941
+Dec 12 19:23:59 ******* macro= 0  E= -2.03206549052085  delta_E= -1.06735e-05  |g|= 1.41049e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03206549052085  delta_E= -8.88178e-16  |g|= 6.22758e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03206549052085  |g|= 6.22758e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03206549052085
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032065490521
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0984830842575755
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9940e-01  3.0617e-01 -9.5609e-03 -5.4532e-03]
+                  DEBUG     [ 3.0617e-01  4.9940e-01 -5.4530e-03 -9.5614e-03]
+                  DEBUG     [-9.5609e-03 -5.4530e-03  6.0687e-04  2.9246e-04]
+                  DEBUG     [-5.4532e-03 -9.5614e-03  2.9246e-04  6.0688e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.500005774728 (target is       0.500000000000)
+Dec 12 19:23:59   DEBUG   dmu predictions:
+                  DEBUG       value      weight
+Dec 12 19:23:59   DEBUG    -0.000015   0.367873
+Dec 12 19:23:59   DEBUG    -0.000016   0.999999
+Dec 12 19:23:59    INFO adaptive chemical potential fitting, dmu =      -0.000015483610
+Dec 12 19:23:59 ******* chemical potential fitting:
+                ******* finite difference dMu =      -0.000015483610
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265390336608201  LUMO = 0.0843774903340378
+Dec 12 19:23:59 ******* Initial guess E= -2.03202380372996  |g|= 0.00474035
+Dec 12 19:23:59 ******* macro= 0  E= -2.03203449639398  delta_E= -1.06927e-05  |g|= 1.41185e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03203449639398  delta_E= 0  |g|= 6.20637e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03203449639398  |g|= 6.20637e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03203449639398
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032034496394
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0984521168566324
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9940e-01  3.0617e-01 -9.5613e-03 -5.4535e-03]
+                  DEBUG     [ 3.0617e-01  4.9939e-01 -5.4533e-03 -9.5618e-03]
+                  DEBUG     [-9.5613e-03 -5.4533e-03  6.0687e-04  2.9245e-04]
+                  DEBUG     [-5.4535e-03 -9.5618e-03  2.9245e-04  6.0688e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.500000039048 (target is       0.500000000000)
+Dec 12 19:23:59    INFO saving chemical potential fitting history to ./frecord
+Dec 12 19:23:59   DEBUG E0 =       0.000000000000, E1 =      -1.691746951074, E2 =       0.757717350464, E =      -0.934029600610
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9940e-01  3.0617e-01 -9.5613e-03 -5.4535e-03]
+                  DEBUG     [ 3.0617e-01  4.9939e-01 -5.4533e-03 -9.5618e-03]
+                  DEBUG     [-9.5613e-03 -5.4533e-03  6.0687e-04  2.9245e-04]
+                  DEBUG     [-5.4535e-03 -9.5618e-03  2.9245e-04  6.0688e-04]]]
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49940
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00061
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00061
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59   DEBUG Construct Heff for DMET.
+Dec 12 19:23:59   DEBUG   imp_idx: 0-3
+Dec 12 19:23:59   DEBUG   env_idx: 4-5
+Dec 12 19:23:59    INFO FCI solver Run DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG ao2mo for DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm2
+Dec 12 19:23:59   DEBUG run DMET Hamiltonian:
+                  DEBUG E0 =       0.000000000000, E1 =      -1.691746951074, E2 =       0.448649996667, E =      -1.243096954407
+Dec 12 19:23:59 ******* Local density matrix (impurity):
+Dec 12 19:23:59 ******* [[ 4.9940e-01  3.0617e-01 -9.5613e-03 -5.4535e-03]
+                *******  [ 3.0617e-01  4.9939e-01 -5.4533e-03 -9.5618e-03]
+                *******  [-9.5613e-03 -5.4533e-03  6.0687e-04  2.9245e-04]
+                *******  [-5.4535e-03 -9.5618e-03  2.9245e-04  6.0688e-04]]
+Dec 12 19:23:59 ******* nelec per cell (impurity) =       2.000000156192
+Dec 12 19:23:59 ******* Energy per cell (impurity) =      -1.243096954407
+Dec 12 19:23:59 ******* last_dmu =      -0.005134614925
+Dec 12 19:23:59 ******* E(DMET) =      -1.243096954407
+Dec 12 19:23:59 ####### 
+                ####### fitting correlation potential
+                ####### 
+Dec 12 19:23:59 ******* Using two-step vcor fitting
+Dec 12 19:23:59    INFO Impurity model stage  max 500 steps
+Dec 12 19:23:59    INFO impurity fitting? False
+Dec 12 19:23:59   DEBUG   imp_idx: 0-5
+Dec 12 19:23:59    INFO det (diagonal fitting)? False
+Dec 12 19:23:59   DEBUG   det_idx: 
+Dec 12 19:23:59    INFO Using analytic gradient for 0 T
+Dec 12 19:23:59    INFO CIAH used in minimizer
+Dec 12 19:23:59   DEBUG CIAH: CG stage. num_cg_steps = 10
+Dec 12 19:23:59   DEBUG   Iter           Value               Grad                 Step           Step relative
+                  DEBUG ---------------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG    0       0.100694146312       0.000898380386       0.000099179980       1.198e-02
+Dec 12 19:23:59   DEBUG    1       0.100694020309       0.003046674092       0.000122374796       1.325e-01
+Dec 12 19:23:59   DEBUG    2       0.100693257952       0.000440749269       0.000797778824       7.304e-02
+Dec 12 19:23:59   DEBUG    3       0.100693176814       0.000420829015       0.000076113201       2.000e-01
+Dec 12 19:23:59   DEBUG CG: dy (   8.11382099286e-08) <           1e-07 reached.
+Dec 12 19:23:59    INFO Optimization terminated successfully.
+Dec 12 19:23:59    INFO          Current function value: 0.100693
+Dec 12 19:23:59    INFO          Iterations: 4
+Dec 12 19:23:59    INFO          Function evaluations: 46
+Dec 12 19:23:59    INFO          Gradient evaluations: 5
+Dec 12 19:23:59    INFO Minimizer converge pattern: 3 
+Dec 12 19:23:59    INFO Current function value:      0.10069318
+Dec 12 19:23:59    INFO Norm of gradients: 0.00042082901514440364
+Dec 12 19:23:59    INFO Norm diff of x:      0.00100008
+Dec 12 19:23:59    INFO Old result used
+Dec 12 19:23:59   DEBUG   rdm1 target:
+                  DEBUG   [[[ 4.9940e-01  3.0617e-01 -9.5613e-03 -5.4535e-03  2.3517e-01 -2.3503e-01]
+                  DEBUG     [ 3.0617e-01  4.9939e-01 -5.4533e-03 -9.5618e-03  2.3515e-01  2.3505e-01]
+                  DEBUG     [-9.5613e-03 -5.4533e-03  6.0687e-04  2.9245e-04 -4.0880e-03  6.2246e-03]
+                  DEBUG     [-5.4535e-03 -9.5618e-03  2.9245e-04  6.0688e-04 -4.0880e-03 -6.2256e-03]
+                  DEBUG     [ 2.3517e-01  2.3515e-01 -4.0880e-03 -4.0880e-03  2.0063e-01 -2.1539e-05]
+                  DEBUG     [-2.3503e-01  2.3505e-01  6.2246e-03 -6.2256e-03 -2.1539e-05  7.9937e-01]]]
+Dec 12 19:23:59   DEBUG   rdm1 fitted:
+                  DEBUG   [[[ 4.9984e-01  3.3653e-01 -9.7423e-03 -5.6771e-03  2.6137e-01 -2.6135e-01]
+                  DEBUG     [ 3.3653e-01  4.9984e-01 -5.6773e-03 -9.7428e-03  2.6135e-01  2.6138e-01]
+                  DEBUG     [-9.7423e-03 -5.6773e-03  1.9273e-04  9.1542e-05 -4.8188e-03  6.5055e-03]
+                  DEBUG     [-5.6771e-03 -9.7428e-03  9.1542e-05  1.9276e-04 -4.8184e-03 -6.5072e-03]
+                  DEBUG     [ 2.6137e-01  2.6135e-01 -4.8188e-03 -4.8184e-03  1.6335e-01 -2.5482e-05]
+                  DEBUG     [-2.6135e-01  2.6138e-01  6.5055e-03 -6.5072e-03 -2.5482e-05  8.3659e-01]]]
+Dec 12 19:23:59 ******* residue (begin) =       0.100694583262
+Dec 12 19:23:59    INFO residue (end)   =       0.100693176814
+Dec 12 19:23:59 ******* residue (begin) =       0.100694583262
+Dec 12 19:23:59 ******* residue (end)   =       0.100693176814
+Dec 12 19:23:59 ******* trace of vcor: [5.5143e-06 5.5143e-06]
+Dec 12 19:23:59 ####### 
+                ####### DMET Progress
+                ####### 
+Dec 12 19:23:59 *******   Iter         Energy                 dE                RdmErr                Nelec                 dVcor      DIIS
+Dec 12 19:23:59 *******    0      -1.243371414160          -1.243e+00       0.100786195514       0.500000134658          2.47023e-01   0  0
+Dec 12 19:23:59 *******    1      -1.243155092146           2.163e-04       0.100944730030       0.499999978845          1.82879e-04   0  0
+Dec 12 19:23:59 *******    2      -1.243096954407           5.814e-05       0.100693176814       0.500000039048          1.43759e-04   0  0
+Dec 12 19:23:59 
+Dec 12 19:23:59 ####### 
+                ####### DMET Iteration 3
+                ####### 
+Dec 12 19:23:59 ####### 
+                ####### solving mean-field problem
+                ####### 
+Dec 12 19:23:59 ******* Vcor =
+                ******* [[[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]
+                ******* 
+                *******  [[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]]
+Dec 12 19:23:59 ******* Mu (guess) =      -1.315784279720
+Dec 12 19:23:59    INFO Restricted Hartree-Fock
+Dec 12 19:23:59 ******* Local density matrix (mean-field): 
+                ******* [[[ 4.9981e-01  3.3663e-01 -9.7424e-03 -5.6765e-03]
+                *******   [ 3.3663e-01  4.9981e-01 -5.6767e-03 -9.7429e-03]
+                *******   [-9.7424e-03 -5.6767e-03  1.9277e-04  9.1462e-05]
+                *******   [-5.6765e-03 -9.7429e-03  9.1462e-05  1.9279e-04]]]
+Dec 12 19:23:59 ******* Chemical potential (mean-field) = -1.3157842797196762
+Dec 12 19:23:59 ******* Energy per cell (mean-field) =      -2.416895726487
+Dec 12 19:23:59 ******* Gap (mean-field) = 0.34737432544469904
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49981
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00019
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49981
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00019
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59    INFO Update DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:59    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:59    INFO set_Ham: set vj, vk
+Dec 12 19:23:59    INFO set_Ham: set veff, vhf
+Dec 12 19:23:59    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:59    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:59 ####### 
+                ####### constructing impurity problem
+                ####### 
+Dec 12 19:23:59 ******* Making embedding basis
+Dec 12 19:23:59   DEBUG imp_idx for bath : 0-1             [val  : 0-1] 
+Dec 12 19:23:59   DEBUG env_idx for bath : 2-11            [virt : 2-3] 
+Dec 12 19:23:59   DEBUG   Singular values:
+                  DEBUG   [0.3699 0.3695]
+Dec 12 19:23:59   DEBUG   Singular values discarded:
+                  DEBUG   []
+Dec 12 19:23:59   DEBUG Zero singular values number: 0
+Dec 12 19:23:59   DEBUG nimp : 4
+Dec 12 19:23:59   DEBUG nbath: 2
+Dec 12 19:23:59 ******* Constructing impurity Hamiltonian
+Dec 12 19:23:59    INFO Two-body part
+Dec 12 19:23:59    INFO Get ERI from Lpq in AO
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     1 / 2     
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     2 / 2     
+Dec 12 19:23:59   DEBUG   ERI restore
+Dec 12 19:23:59    INFO H2 memory allocated size = 0 MB
+Dec 12 19:23:59    INFO One-body part
+Dec 12 19:23:59   DEBUG   transform hcore
+Dec 12 19:23:59   DEBUG   transform ovlp
+Dec 12 19:23:59   DEBUG   transform fock
+Dec 12 19:23:59   DEBUG   Construct JK_emb
+Dec 12 19:23:59   DEBUG   Construct JK_core
+Dec 12 19:23:59 ####### 
+                ####### solving impurity problem
+                ####### 
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265462261888269  LUMO = 0.0843918294390243
+Dec 12 19:23:59 ******* Initial guess E= -2.03194588129114  |g|= 0.00468554
+Dec 12 19:23:59 ******* macro= 0  E= -2.03195640175833  delta_E= -1.05205e-05  |g|= 1.38295e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03195640175833  delta_E= 8.88178e-16  |g|= 4.60086e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03195640175833  |g|= 4.60086e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03195640175833
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.031956401758
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.098318449460122
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9937e-01  3.0636e-01 -9.5656e-03 -5.4456e-03]
+                  DEBUG     [ 3.0636e-01  4.9937e-01 -5.4456e-03 -9.5657e-03]
+                  DEBUG     [-9.5656e-03 -5.4456e-03  6.0708e-04  2.9204e-04]
+                  DEBUG     [-5.4456e-03 -9.5657e-03  2.9204e-04  6.0708e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.499978851056 (target is       0.500000000000)
+Dec 12 19:23:59   DEBUG   dmu predictions:
+                  DEBUG       value      weight
+Dec 12 19:23:59   DEBUG     0.000056   0.135334
+Dec 12 19:23:59   DEBUG     0.000057   0.367879
+Dec 12 19:23:59   DEBUG     0.000057   0.999999
+Dec 12 19:23:59    INFO adaptive chemical potential fitting, dmu =       0.000056962808
+Dec 12 19:23:59 ******* chemical potential fitting:
+                ******* finite difference dMu =       0.000056962808
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.26547158899176  LUMO = 0.0843822134494516
+Dec 12 19:23:59 ******* Initial guess E= -2.03205997039837  |g|= 0.00468206
+Dec 12 19:23:59 ******* macro= 0  E= -2.03207042138879  delta_E= -1.0451e-05  |g|= 1.37727e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03207042138879  delta_E= 0  |g|= 4.48685e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03207042138879  |g|= 4.48685e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03207042138879
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032070421389
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0984323726590297
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0636e-01 -9.5640e-03 -5.4446e-03]
+                  DEBUG     [ 3.0636e-01  4.9939e-01 -5.4445e-03 -9.5641e-03]
+                  DEBUG     [-9.5640e-03 -5.4445e-03  6.0708e-04  2.9207e-04]
+                  DEBUG     [-5.4446e-03 -9.5641e-03  2.9207e-04  6.0708e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.499999940440 (target is       0.500000000000)
+Dec 12 19:23:59    INFO saving chemical potential fitting history to ./frecord
+Dec 12 19:23:59   DEBUG E0 =       0.000000000000, E1 =      -1.691671791160, E2 =       0.757634227750, E =      -0.934037563409
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0636e-01 -9.5640e-03 -5.4446e-03]
+                  DEBUG     [ 3.0636e-01  4.9939e-01 -5.4445e-03 -9.5641e-03]
+                  DEBUG     [-9.5640e-03 -5.4445e-03  6.0708e-04  2.9207e-04]
+                  DEBUG     [-5.4446e-03 -9.5641e-03  2.9207e-04  6.0708e-04]]]
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00061
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00061
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59   DEBUG Construct Heff for DMET.
+Dec 12 19:23:59   DEBUG   imp_idx: 0-3
+Dec 12 19:23:59   DEBUG   env_idx: 4-5
+Dec 12 19:23:59    INFO FCI solver Run DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG ao2mo for DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm2
+Dec 12 19:23:59   DEBUG run DMET Hamiltonian:
+                  DEBUG E0 =       0.000000000000, E1 =      -1.691671791160, E2 =       0.448582531930, E =      -1.243089259230
+Dec 12 19:23:59 ******* Local density matrix (impurity):
+Dec 12 19:23:59 ******* [[ 4.9939e-01  3.0636e-01 -9.5640e-03 -5.4446e-03]
+                *******  [ 3.0636e-01  4.9939e-01 -5.4445e-03 -9.5641e-03]
+                *******  [-9.5640e-03 -5.4445e-03  6.0708e-04  2.9207e-04]
+                *******  [-5.4446e-03 -9.5641e-03  2.9207e-04  6.0708e-04]]
+Dec 12 19:23:59 ******* nelec per cell (impurity) =       1.999999761759
+Dec 12 19:23:59 ******* Energy per cell (impurity) =      -1.243089259230
+Dec 12 19:23:59 ******* last_dmu =      -0.005077652118
+Dec 12 19:23:59 ******* E(DMET) =      -1.243089259230
+Dec 12 19:23:59 ####### 
+                ####### fitting correlation potential
+                ####### 
+Dec 12 19:23:59 ******* Using two-step vcor fitting
+Dec 12 19:23:59    INFO Impurity model stage  max 500 steps
+Dec 12 19:23:59    INFO impurity fitting? False
+Dec 12 19:23:59   DEBUG   imp_idx: 0-5
+Dec 12 19:23:59    INFO det (diagonal fitting)? False
+Dec 12 19:23:59   DEBUG   det_idx: 
+Dec 12 19:23:59    INFO Using analytic gradient for 0 T
+Dec 12 19:23:59    INFO CIAH used in minimizer
+Dec 12 19:23:59   DEBUG CIAH: CG stage. num_cg_steps = 10
+Dec 12 19:23:59   DEBUG   Iter           Value               Grad                 Step           Step relative
+                  DEBUG ---------------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG    0       0.100574441510       0.000421973899       0.000022036089       1.343e-02
+Dec 12 19:23:59   DEBUG CG: dy (   2.10402744671e-08) <           1e-07 reached.
+Dec 12 19:23:59    INFO Optimization terminated successfully.
+Dec 12 19:23:59    INFO          Current function value: 0.100574
+Dec 12 19:23:59    INFO          Iterations: 1
+Dec 12 19:23:59    INFO          Function evaluations: 12
+Dec 12 19:23:59    INFO          Gradient evaluations: 2
+Dec 12 19:23:59    INFO Minimizer converge pattern: 3 
+Dec 12 19:23:59    INFO Current function value:      0.10057444
+Dec 12 19:23:59    INFO Norm of gradients: 0.0004219738991108023
+Dec 12 19:23:59    INFO Norm diff of x:      0.00002204
+Dec 12 19:23:59    INFO Old result used
+Dec 12 19:23:59   DEBUG   rdm1 target:
+                  DEBUG   [[[ 4.9939e-01  3.0636e-01 -9.5640e-03 -5.4446e-03  2.3506e-01 -2.3494e-01]
+                  DEBUG     [ 3.0636e-01  4.9939e-01 -5.4445e-03 -9.5641e-03  2.3506e-01  2.3494e-01]
+                  DEBUG     [-9.5640e-03 -5.4445e-03  6.0708e-04  2.9207e-04 -4.0829e-03  6.2445e-03]
+                  DEBUG     [-5.4446e-03 -9.5641e-03  2.9207e-04  6.0708e-04 -4.0829e-03 -6.2445e-03]
+                  DEBUG     [ 2.3506e-01  2.3506e-01 -4.0829e-03 -4.0829e-03  2.0033e-01 -7.3072e-07]
+                  DEBUG     [-2.3494e-01  2.3494e-01  6.2445e-03 -6.2445e-03 -7.3072e-07  7.9967e-01]]]
+Dec 12 19:23:59   DEBUG   rdm1 fitted:
+                  DEBUG   [[[ 4.9982e-01  3.3676e-01 -9.7388e-03 -5.6724e-03  2.6123e-01 -2.6120e-01]
+                  DEBUG     [ 3.3676e-01  4.9982e-01 -5.6729e-03 -9.7389e-03  2.6123e-01  2.6120e-01]
+                  DEBUG     [-9.7388e-03 -5.6729e-03  1.9265e-04  9.1256e-05 -4.8124e-03  6.5132e-03]
+                  DEBUG     [-5.6724e-03 -9.7389e-03  9.1256e-05  1.9266e-04 -4.8123e-03 -6.5141e-03]
+                  DEBUG     [ 2.6123e-01  2.6123e-01 -4.8124e-03 -4.8123e-03  1.6314e-01  1.0703e-07]
+                  DEBUG     [-2.6120e-01  2.6120e-01  6.5132e-03 -6.5141e-03  1.0703e-07  8.3684e-01]]]
+Dec 12 19:23:59 ******* residue (begin) =       0.100574462550
+Dec 12 19:23:59    INFO residue (end)   =       0.100574441510
+Dec 12 19:23:59 ******* residue (begin) =       0.100574462550
+Dec 12 19:23:59 ******* residue (end)   =       0.100574441510
+Dec 12 19:23:59 ******* Keep trace of vcor unchanged
+Dec 12 19:23:59 ******* trace of vcor: [5.5143e-06 5.5143e-06]
+Dec 12 19:23:59 ####### 
+                ####### DMET Progress
+                ####### 
+Dec 12 19:23:59 *******   Iter         Energy                 dE                RdmErr                Nelec                 dVcor      DIIS
+Dec 12 19:23:59 *******    0      -1.243371414160          -1.243e+00       0.100786195514       0.500000134658          2.47023e-01   0  0
+Dec 12 19:23:59 *******    1      -1.243155092146           2.163e-04       0.100944730030       0.499999978845          1.82879e-04   0  0
+Dec 12 19:23:59 *******    2      -1.243096954407           5.814e-05       0.100693176814       0.500000039048          1.43759e-04   0  0
+Dec 12 19:23:59 *******    3      -1.243089259230           7.695e-06       0.100574441510       0.499999940440          2.37683e-06   0  0
+Dec 12 19:23:59 
+Dec 12 19:23:59 ####### 
+                ####### DMET Iteration 4
+                ####### 
+Dec 12 19:23:59 ####### 
+                ####### solving mean-field problem
+                ####### 
+Dec 12 19:23:59 ******* Vcor =
+                ******* [[[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]
+                ******* 
+                *******  [[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]]
+Dec 12 19:23:59 ******* Mu (guess) =      -1.315784279720
+Dec 12 19:23:59    INFO Restricted Hartree-Fock
+Dec 12 19:23:59 ******* Local density matrix (mean-field): 
+                ******* [[[ 4.9981e-01  3.3679e-01 -9.7388e-03 -5.6725e-03]
+                *******   [ 3.3679e-01  4.9981e-01 -5.6730e-03 -9.7389e-03]
+                *******   [-9.7388e-03 -5.6730e-03  1.9266e-04  9.1244e-05]
+                *******   [-5.6725e-03 -9.7389e-03  9.1244e-05  1.9267e-04]]]
+Dec 12 19:23:59 ******* Chemical potential (mean-field) = -1.3157842797196762
+Dec 12 19:23:59 ******* Energy per cell (mean-field) =      -2.416937091178
+Dec 12 19:23:59 ******* Gap (mean-field) = 0.34734690521816525
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49981
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00019
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49981
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00019
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59    INFO Update DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:59    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:59    INFO set_Ham: set vj, vk
+Dec 12 19:23:59    INFO set_Ham: set veff, vhf
+Dec 12 19:23:59    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:59    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:59 ####### 
+                ####### constructing impurity problem
+                ####### 
+Dec 12 19:23:59 ******* Making embedding basis
+Dec 12 19:23:59   DEBUG imp_idx for bath : 0-1             [val  : 0-1] 
+Dec 12 19:23:59   DEBUG env_idx for bath : 2-11            [virt : 2-3] 
+Dec 12 19:23:59   DEBUG   Singular values:
+                  DEBUG   [0.3697 0.3694]
+Dec 12 19:23:59   DEBUG   Singular values discarded:
+                  DEBUG   []
+Dec 12 19:23:59   DEBUG Zero singular values number: 0
+Dec 12 19:23:59   DEBUG nimp : 4
+Dec 12 19:23:59   DEBUG nbath: 2
+Dec 12 19:23:59 ******* Constructing impurity Hamiltonian
+Dec 12 19:23:59    INFO Two-body part
+Dec 12 19:23:59    INFO Get ERI from Lpq in AO
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     1 / 2     
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     2 / 2     
+Dec 12 19:23:59   DEBUG   ERI restore
+Dec 12 19:23:59    INFO H2 memory allocated size = 0 MB
+Dec 12 19:23:59    INFO One-body part
+Dec 12 19:23:59   DEBUG   transform hcore
+Dec 12 19:23:59   DEBUG   transform ovlp
+Dec 12 19:23:59   DEBUG   transform fock
+Dec 12 19:23:59   DEBUG   Construct JK_emb
+Dec 12 19:23:59   DEBUG   Construct JK_core
+Dec 12 19:23:59 ####### 
+                ####### solving impurity problem
+                ####### 
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265473977098957  LUMO = 0.0843905891397375
+Dec 12 19:23:59 ******* Initial guess E= -2.031999904137  |g|= 0.00468396
+Dec 12 19:23:59 ******* macro= 0  E= -2.03201039866321  delta_E= -1.04945e-05  |g|= 1.34376e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03201039866321  delta_E= 0  |g|= 4.61516e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03201039866321  |g|= 4.61516e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03201039866321
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032010398663
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.098356469210662
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0642e-01 -9.5643e-03 -5.4422e-03]
+                  DEBUG     [ 3.0642e-01  4.9939e-01 -5.4422e-03 -9.5643e-03]
+                  DEBUG     [-9.5643e-03 -5.4422e-03  6.0711e-04  2.9197e-04]
+                  DEBUG     [-5.4422e-03 -9.5643e-03  2.9197e-04  6.0711e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.499997102338 (target is       0.500000000000)
+Dec 12 19:23:59   DEBUG   dmu predictions:
+                  DEBUG       value      weight
+Dec 12 19:23:59   DEBUG     0.000008   0.049786
+Dec 12 19:23:59   DEBUG     0.000008   0.135335
+Dec 12 19:23:59   DEBUG     0.000008   0.367879
+Dec 12 19:23:59   DEBUG     0.000008   0.999999
+Dec 12 19:23:59    INFO adaptive chemical potential fitting, dmu =       0.000007818790
+Dec 12 19:23:59 ******* chemical potential fitting:
+                ******* finite difference dMu =       0.000007818790
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265475256721549  LUMO = 0.0843892701050051
+Dec 12 19:23:59 ******* Initial guess E= -2.03201556438952  |g|= 0.00468349
+Dec 12 19:23:59 ******* macro= 0  E= -2.0320260494496  delta_E= -1.04851e-05  |g|= 1.34296e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.0320260494496  delta_E= 0  |g|= 4.59809e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.0320260494496  |g|= 4.59809e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.0320260494496
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032026049450
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0983721067449053
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0642e-01 -9.5640e-03 -5.4421e-03]
+                  DEBUG     [ 3.0642e-01  4.9939e-01 -5.4421e-03 -9.5641e-03]
+                  DEBUG     [-9.5640e-03 -5.4421e-03  6.0711e-04  2.9197e-04]
+                  DEBUG     [-5.4421e-03 -9.5641e-03  2.9197e-04  6.0711e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.499999996586 (target is       0.500000000000)
+Dec 12 19:23:59    INFO saving chemical potential fitting history to ./frecord
+Dec 12 19:23:59   DEBUG E0 =       0.000000000000, E1 =      -1.691639554858, E2 =       0.757613676305, E =      -0.934025878553
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0642e-01 -9.5640e-03 -5.4421e-03]
+                  DEBUG     [ 3.0642e-01  4.9939e-01 -5.4421e-03 -9.5641e-03]
+                  DEBUG     [-9.5640e-03 -5.4421e-03  6.0711e-04  2.9197e-04]
+                  DEBUG     [-5.4421e-03 -9.5641e-03  2.9197e-04  6.0711e-04]]]
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00061
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00061
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59   DEBUG Construct Heff for DMET.
+Dec 12 19:23:59   DEBUG   imp_idx: 0-3
+Dec 12 19:23:59   DEBUG   env_idx: 4-5
+Dec 12 19:23:59    INFO FCI solver Run DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG ao2mo for DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm2
+Dec 12 19:23:59   DEBUG run DMET Hamiltonian:
+                  DEBUG E0 =       0.000000000000, E1 =      -1.691639554858, E2 =       0.448559999676, E =      -1.243079555182
+Dec 12 19:23:59 ******* Local density matrix (impurity):
+Dec 12 19:23:59 ******* [[ 4.9939e-01  3.0642e-01 -9.5640e-03 -5.4421e-03]
+                *******  [ 3.0642e-01  4.9939e-01 -5.4421e-03 -9.5641e-03]
+                *******  [-9.5640e-03 -5.4421e-03  6.0711e-04  2.9197e-04]
+                *******  [-5.4421e-03 -9.5641e-03  2.9197e-04  6.0711e-04]]
+Dec 12 19:23:59 ******* nelec per cell (impurity) =       1.999999986345
+Dec 12 19:23:59 ******* Energy per cell (impurity) =      -1.243079555182
+Dec 12 19:23:59 ******* last_dmu =      -0.005069833328
+Dec 12 19:23:59 ******* E(DMET) =      -1.243079555182
+Dec 12 19:23:59 ####### 
+                ####### fitting correlation potential
+                ####### 
+Dec 12 19:23:59 ******* Using two-step vcor fitting
+Dec 12 19:23:59    INFO Impurity model stage  max 500 steps
+Dec 12 19:23:59    INFO impurity fitting? False
+Dec 12 19:23:59   DEBUG   imp_idx: 0-5
+Dec 12 19:23:59    INFO det (diagonal fitting)? False
+Dec 12 19:23:59   DEBUG   det_idx: 
+Dec 12 19:23:59    INFO Using analytic gradient for 0 T
+Dec 12 19:23:59    INFO CIAH used in minimizer
+Dec 12 19:23:59   DEBUG CIAH: CG stage. num_cg_steps = 10
+Dec 12 19:23:59   DEBUG   Iter           Value               Grad                 Step           Step relative
+                  DEBUG ---------------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG    0       0.100542361095       0.000410393226       0.000019515834       1.404e-02
+Dec 12 19:23:59   DEBUG CG: dy (   1.64258436991e-08) <           1e-07 reached.
+Dec 12 19:23:59    INFO Optimization terminated successfully.
+Dec 12 19:23:59    INFO          Current function value: 0.100542
+Dec 12 19:23:59    INFO          Iterations: 1
+Dec 12 19:23:59    INFO          Function evaluations: 12
+Dec 12 19:23:59    INFO          Gradient evaluations: 2
+Dec 12 19:23:59    INFO Minimizer converge pattern: 3 
+Dec 12 19:23:59    INFO Current function value:      0.10054236
+Dec 12 19:23:59    INFO Norm of gradients: 0.00041039322608629606
+Dec 12 19:23:59    INFO Norm diff of x:      0.00001952
+Dec 12 19:23:59    INFO Old result used
+Dec 12 19:23:59   DEBUG   rdm1 target:
+                  DEBUG   [[[ 4.9939e-01  3.0642e-01 -9.5640e-03 -5.4421e-03  2.3503e-01 -2.3490e-01]
+                  DEBUG     [ 3.0642e-01  4.9939e-01 -5.4421e-03 -9.5641e-03  2.3503e-01  2.3490e-01]
+                  DEBUG     [-9.5640e-03 -5.4421e-03  6.0711e-04  2.9197e-04 -4.0812e-03  6.2488e-03]
+                  DEBUG     [-5.4421e-03 -9.5641e-03  2.9197e-04  6.0711e-04 -4.0812e-03 -6.2488e-03]
+                  DEBUG     [ 2.3503e-01  2.3503e-01 -4.0812e-03 -4.0812e-03  2.0024e-01 -8.1032e-07]
+                  DEBUG     [-2.3490e-01  2.3490e-01  6.2488e-03 -6.2488e-03 -8.1032e-07  7.9976e-01]]]
+Dec 12 19:23:59   DEBUG   rdm1 fitted:
+                  DEBUG   [[[ 4.9981e-01  3.3683e-01 -9.7390e-03 -5.6726e-03  2.6119e-01 -2.6115e-01]
+                  DEBUG     [ 3.3683e-01  4.9981e-01 -5.6731e-03 -9.7391e-03  2.6119e-01  2.6115e-01]
+                  DEBUG     [-9.7390e-03 -5.6731e-03  1.9267e-04  9.1229e-05 -4.8115e-03  6.5150e-03]
+                  DEBUG     [-5.6726e-03 -9.7391e-03  9.1229e-05  1.9268e-04 -4.8113e-03 -6.5159e-03]
+                  DEBUG     [ 2.6119e-01  2.6119e-01 -4.8115e-03 -4.8113e-03  1.6308e-01 -1.2689e-06]
+                  DEBUG     [-2.6115e-01  2.6115e-01  6.5150e-03 -6.5159e-03 -1.2689e-06  8.3692e-01]]]
+Dec 12 19:23:59 ******* residue (begin) =       0.100542377521
+Dec 12 19:23:59    INFO residue (end)   =       0.100542361095
+Dec 12 19:23:59 ******* residue (begin) =       0.100542377521
+Dec 12 19:23:59 ******* residue (end)   =       0.100542361095
+Dec 12 19:23:59 ******* Keep trace of vcor unchanged
+Dec 12 19:23:59 ******* trace of vcor: [5.5143e-06 5.5143e-06]
+Dec 12 19:23:59 ####### 
+                ####### DMET Progress
+                ####### 
+Dec 12 19:23:59 *******   Iter         Energy                 dE                RdmErr                Nelec                 dVcor      DIIS
+Dec 12 19:23:59 *******    0      -1.243371414160          -1.243e+00       0.100786195514       0.500000134658          2.47023e-01   0  0
+Dec 12 19:23:59 *******    1      -1.243155092146           2.163e-04       0.100944730030       0.499999978845          1.82879e-04   0  0
+Dec 12 19:23:59 *******    2      -1.243096954407           5.814e-05       0.100693176814       0.500000039048          1.43759e-04   0  0
+Dec 12 19:23:59 *******    3      -1.243089259230           7.695e-06       0.100574441510       0.499999940440          2.37683e-06   0  0
+Dec 12 19:23:59 *******    4      -1.243079555182           9.704e-06       0.100542361095       0.499999996586          2.14750e-06   0  0
+Dec 12 19:23:59 
+Dec 12 19:23:59 ####### 
+                ####### DMET Iteration 5
+                ####### 
+Dec 12 19:23:59 ####### 
+                ####### solving mean-field problem
+                ####### 
+Dec 12 19:23:59 ******* Vcor =
+                ******* [[[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]
+                ******* 
+                *******  [[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]]
+Dec 12 19:23:59 ******* Mu (guess) =      -1.315784279720
+Dec 12 19:23:59    INFO Restricted Hartree-Fock
+Dec 12 19:23:59 ******* Local density matrix (mean-field): 
+                ******* [[[ 4.9981e-01  3.3684e-01 -9.7391e-03 -5.6727e-03]
+                *******   [ 3.3684e-01  4.9981e-01 -5.6732e-03 -9.7392e-03]
+                *******   [-9.7391e-03 -5.6732e-03  1.9268e-04  9.1230e-05]
+                *******   [-5.6727e-03 -9.7392e-03  9.1230e-05  1.9269e-04]]]
+Dec 12 19:23:59 ******* Chemical potential (mean-field) = -1.3157842797196762
+Dec 12 19:23:59 ******* Energy per cell (mean-field) =      -2.416925826101
+Dec 12 19:23:59 ******* Gap (mean-field) = 0.34732830219582844
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49981
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00019
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49981
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00019
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59    INFO Update DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:59    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:59    INFO set_Ham: set vj, vk
+Dec 12 19:23:59    INFO set_Ham: set veff, vhf
+Dec 12 19:23:59    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:59    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:59 ####### 
+                ####### constructing impurity problem
+                ####### 
+Dec 12 19:23:59 ******* Making embedding basis
+Dec 12 19:23:59   DEBUG imp_idx for bath : 0-1             [val  : 0-1] 
+Dec 12 19:23:59   DEBUG env_idx for bath : 2-11            [virt : 2-3] 
+Dec 12 19:23:59   DEBUG   Singular values:
+                  DEBUG   [0.3697 0.3693]
+Dec 12 19:23:59   DEBUG   Singular values discarded:
+                  DEBUG   []
+Dec 12 19:23:59   DEBUG Zero singular values number: 0
+Dec 12 19:23:59   DEBUG nimp : 4
+Dec 12 19:23:59   DEBUG nbath: 2
+Dec 12 19:23:59 ******* Constructing impurity Hamiltonian
+Dec 12 19:23:59    INFO Two-body part
+Dec 12 19:23:59    INFO Get ERI from Lpq in AO
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     1 / 2     
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     2 / 2     
+Dec 12 19:23:59   DEBUG   ERI restore
+Dec 12 19:23:59    INFO H2 memory allocated size = 0 MB
+Dec 12 19:23:59    INFO One-body part
+Dec 12 19:23:59   DEBUG   transform hcore
+Dec 12 19:23:59   DEBUG   transform ovlp
+Dec 12 19:23:59   DEBUG   transform fock
+Dec 12 19:23:59   DEBUG   Construct JK_emb
+Dec 12 19:23:59   DEBUG   Construct JK_core
+Dec 12 19:23:59 ####### 
+                ####### solving impurity problem
+                ####### 
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265475146061185  LUMO = 0.0843927407406413
+Dec 12 19:23:59 ******* Initial guess E= -2.03199700505984  |g|= 0.00468476
+Dec 12 19:23:59 ******* macro= 0  E= -2.03200750613956  delta_E= -1.05011e-05  |g|= 1.33246e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03200750613956  delta_E= 4.44089e-16  |g|= 4.63468e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03200750613956  |g|= 4.63468e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03200750613956
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032007506140
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0983490747860998
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0644e-01 -9.5641e-03 -5.4414e-03]
+                  DEBUG     [ 3.0644e-01  4.9939e-01 -5.4414e-03 -9.5641e-03]
+                  DEBUG     [-9.5641e-03 -5.4414e-03  6.0712e-04  2.9194e-04]
+                  DEBUG     [-5.4414e-03 -9.5641e-03  2.9194e-04  6.0712e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.499999409639 (target is       0.500000000000)
+Dec 12 19:23:59   DEBUG   dmu predictions:
+                  DEBUG       value      weight
+Dec 12 19:23:59   DEBUG     0.000002   0.018315
+Dec 12 19:23:59   DEBUG     0.000002   0.049787
+Dec 12 19:23:59   DEBUG     0.000002   0.135335
+Dec 12 19:23:59   DEBUG     0.000002   0.367879
+Dec 12 19:23:59   DEBUG     0.000002   1.000000
+Dec 12 19:23:59    INFO adaptive chemical potential fitting, dmu =       0.000001594174
+Dec 12 19:23:59 ******* chemical potential fitting:
+                ******* finite difference dMu =       0.000001594174
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265475406922066  LUMO = 0.0843924718493262
+Dec 12 19:23:59 ******* Initial guess E= -2.03200019803466  |g|= 0.00468467
+Dec 12 19:23:59 ******* macro= 0  E= -2.03201069718585  delta_E= -1.04992e-05  |g|= 1.3323e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03201069718585  delta_E= 4.44089e-16  |g|= 4.63111e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03201069718585  |g|= 4.63111e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03201069718585
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032010697186
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.098352263131639
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0644e-01 -9.5640e-03 -5.4414e-03]
+                  DEBUG     [ 3.0644e-01  4.9939e-01 -5.4414e-03 -9.5640e-03]
+                  DEBUG     [-9.5640e-03 -5.4414e-03  6.0712e-04  2.9194e-04]
+                  DEBUG     [-5.4414e-03 -9.5640e-03  2.9194e-04  6.0712e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.499999999717 (target is       0.500000000000)
+Dec 12 19:23:59    INFO saving chemical potential fitting history to ./frecord
+Dec 12 19:23:59   DEBUG E0 =       0.000000000000, E1 =      -1.691630106144, E2 =       0.757608146805, E =      -0.934021959339
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0644e-01 -9.5640e-03 -5.4414e-03]
+                  DEBUG     [ 3.0644e-01  4.9939e-01 -5.4414e-03 -9.5640e-03]
+                  DEBUG     [-9.5640e-03 -5.4414e-03  6.0712e-04  2.9194e-04]
+                  DEBUG     [-5.4414e-03 -9.5640e-03  2.9194e-04  6.0712e-04]]]
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00061
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00061
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59   DEBUG Construct Heff for DMET.
+Dec 12 19:23:59   DEBUG   imp_idx: 0-3
+Dec 12 19:23:59   DEBUG   env_idx: 4-5
+Dec 12 19:23:59    INFO FCI solver Run DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG ao2mo for DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm2
+Dec 12 19:23:59   DEBUG run DMET Hamiltonian:
+                  DEBUG E0 =       0.000000000000, E1 =      -1.691630106144, E2 =       0.448553535886, E =      -1.243076570258
+Dec 12 19:23:59 ******* Local density matrix (impurity):
+Dec 12 19:23:59 ******* [[ 4.9939e-01  3.0644e-01 -9.5640e-03 -5.4414e-03]
+                *******  [ 3.0644e-01  4.9939e-01 -5.4414e-03 -9.5640e-03]
+                *******  [-9.5640e-03 -5.4414e-03  6.0712e-04  2.9194e-04]
+                *******  [-5.4414e-03 -9.5640e-03  2.9194e-04  6.0712e-04]]
+Dec 12 19:23:59 ******* nelec per cell (impurity) =       1.999999998868
+Dec 12 19:23:59 ******* Energy per cell (impurity) =      -1.243076570258
+Dec 12 19:23:59 ******* last_dmu =      -0.005068239154
+Dec 12 19:23:59 ******* E(DMET) =      -1.243076570258
+Dec 12 19:23:59 ####### 
+                ####### fitting correlation potential
+                ####### 
+Dec 12 19:23:59 ******* Using two-step vcor fitting
+Dec 12 19:23:59    INFO Impurity model stage  max 500 steps
+Dec 12 19:23:59    INFO impurity fitting? False
+Dec 12 19:23:59   DEBUG   imp_idx: 0-5
+Dec 12 19:23:59    INFO det (diagonal fitting)? False
+Dec 12 19:23:59   DEBUG   det_idx: 
+Dec 12 19:23:59    INFO Using analytic gradient for 0 T
+Dec 12 19:23:59    INFO CIAH used in minimizer
+Dec 12 19:23:59   DEBUG CIAH: CG stage. num_cg_steps = 10
+Dec 12 19:23:59   DEBUG   Iter           Value               Grad                 Step           Step relative
+                  DEBUG ---------------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG    0       0.100533218668       0.001628720162       0.000040448342       9.824e-02
+Dec 12 19:23:59   DEBUG CG: dy (   2.09467630741e-08) <           1e-07 reached.
+Dec 12 19:23:59    INFO Optimization terminated successfully.
+Dec 12 19:23:59    INFO          Current function value: 0.100533
+Dec 12 19:23:59    INFO          Iterations: 1
+Dec 12 19:23:59    INFO          Function evaluations: 10
+Dec 12 19:23:59    INFO          Gradient evaluations: 2
+Dec 12 19:23:59    INFO Minimizer converge pattern: 3 
+Dec 12 19:23:59    INFO Current function value:      0.10053322
+Dec 12 19:23:59    INFO Norm of gradients: 0.0016287201617942925
+Dec 12 19:23:59    INFO Norm diff of x:      0.00004045
+Dec 12 19:23:59    INFO Old result used
+Dec 12 19:23:59   DEBUG   rdm1 target:
+                  DEBUG   [[[ 4.9939e-01  3.0644e-01 -9.5640e-03 -5.4414e-03  2.3502e-01 -2.3489e-01]
+                  DEBUG     [ 3.0644e-01  4.9939e-01 -5.4414e-03 -9.5640e-03  2.3502e-01  2.3489e-01]
+                  DEBUG     [-9.5640e-03 -5.4414e-03  6.0712e-04  2.9194e-04 -4.0807e-03  6.2500e-03]
+                  DEBUG     [-5.4414e-03 -9.5640e-03  2.9194e-04  6.0712e-04 -4.0808e-03 -6.2500e-03]
+                  DEBUG     [ 2.3502e-01  2.3502e-01 -4.0807e-03 -4.0808e-03  2.0022e-01  2.2116e-07]
+                  DEBUG     [-2.3489e-01  2.3489e-01  6.2500e-03 -6.2500e-03  2.2116e-07  7.9978e-01]]]
+Dec 12 19:23:59   DEBUG   rdm1 fitted:
+                  DEBUG   [[[ 4.9981e-01  3.3683e-01 -9.7431e-03 -5.6748e-03  2.6119e-01 -2.6115e-01]
+                  DEBUG     [ 3.3683e-01  4.9980e-01 -5.6752e-03 -9.7432e-03  2.6119e-01  2.6115e-01]
+                  DEBUG     [-9.7431e-03 -5.6752e-03  1.9284e-04  9.1295e-05 -4.8134e-03  6.5182e-03]
+                  DEBUG     [-5.6748e-03 -9.7432e-03  9.1295e-05  1.9285e-04 -4.8134e-03 -6.5192e-03]
+                  DEBUG     [ 2.6119e-01  2.6119e-01 -4.8134e-03 -4.8134e-03  1.6308e-01  4.5058e-06]
+                  DEBUG     [-2.6115e-01  2.6115e-01  6.5182e-03 -6.5192e-03  4.5058e-06  8.3692e-01]]]
+Dec 12 19:23:59 ******* residue (begin) =       0.100533239614
+Dec 12 19:23:59    INFO residue (end)   =       0.100533218668
+Dec 12 19:23:59 ******* residue (begin) =       0.100533239614
+Dec 12 19:23:59 ******* residue (end)   =       0.100533218668
+Dec 12 19:23:59 ******* Keep trace of vcor unchanged
+Dec 12 19:23:59 ******* trace of vcor: [5.5143e-06 5.5143e-06]
+Dec 12 19:23:59 ####### 
+                ####### DMET Progress
+                ####### 
+Dec 12 19:23:59 *******   Iter         Energy                 dE                RdmErr                Nelec                 dVcor      DIIS
+Dec 12 19:23:59 *******    0      -1.243371414160          -1.243e+00       0.100786195514       0.500000134658          2.47023e-01   0  0
+Dec 12 19:23:59 *******    1      -1.243155092146           2.163e-04       0.100944730030       0.499999978845          1.82879e-04   0  0
+Dec 12 19:23:59 *******    2      -1.243096954407           5.814e-05       0.100693176814       0.500000039048          1.43759e-04   0  0
+Dec 12 19:23:59 *******    3      -1.243089259230           7.695e-06       0.100574441510       0.499999940440          2.37683e-06   0  0
+Dec 12 19:23:59 *******    4      -1.243079555182           9.704e-06       0.100542361095       0.499999996586          2.14750e-06   0  0
+Dec 12 19:23:59 *******    5      -1.243076570258           2.985e-06       0.100533218668       0.499999999717          6.41520e-06   1  0
+Dec 12 19:23:59 
+Dec 12 19:23:59 ####### 
+                ####### DMET Iteration 6
+                ####### 
+Dec 12 19:23:59 ####### 
+                ####### solving mean-field problem
+                ####### 
+Dec 12 19:23:59 ******* Vcor =
+                ******* [[[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]
+                ******* 
+                *******  [[-1.2155 -0.0015  0.0846 -0.0203]
+                *******   [-0.0015 -1.2155 -0.0203  0.0846]
+                *******   [ 0.0846 -0.0203  1.2158 -0.4209]
+                *******   [-0.0203  0.0846 -0.4209  1.2152]]]
+Dec 12 19:23:59 ******* Mu (guess) =      -1.315784279720
+Dec 12 19:23:59    INFO Restricted Hartree-Fock
+Dec 12 19:23:59 ******* Local density matrix (mean-field): 
+                ******* [[[ 4.9981e-01  3.3683e-01 -9.7433e-03 -5.6750e-03]
+                *******   [ 3.3683e-01  4.9980e-01 -5.6753e-03 -9.7434e-03]
+                *******   [-9.7433e-03 -5.6753e-03  1.9284e-04  9.1301e-05]
+                *******   [-5.6750e-03 -9.7434e-03  9.1301e-05  1.9285e-04]]]
+Dec 12 19:23:59 ******* Chemical potential (mean-field) = -1.3157842797196762
+Dec 12 19:23:59 ******* Energy per cell (mean-field) =      -2.416913485369
+Dec 12 19:23:59 ******* Gap (mean-field) = 0.34731116228348835
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49981
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00019
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49980
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00019
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59    INFO Update DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO 
+                   INFO -------------------------------------------------------------------------------
+Dec 12 19:23:59    INFO Set DMET mean-field Hamiltonian.
+Dec 12 19:23:59    INFO set_Ham: set hcore, ovlp, rdm1
+Dec 12 19:23:59    INFO set_Ham: set vj, vk
+Dec 12 19:23:59    INFO set_Ham: set veff, vhf
+Dec 12 19:23:59    INFO Imag of LO hcore: 0.0, fock: 0.0, rdm1: 0.0, vxc: 0.0
+Dec 12 19:23:59    INFO -------------------------------------------------------------------------------
+                   INFO 
+Dec 12 19:23:59 ####### 
+                ####### constructing impurity problem
+                ####### 
+Dec 12 19:23:59 ******* Making embedding basis
+Dec 12 19:23:59   DEBUG imp_idx for bath : 0-1             [val  : 0-1] 
+Dec 12 19:23:59   DEBUG env_idx for bath : 2-11            [virt : 2-3] 
+Dec 12 19:23:59   DEBUG   Singular values:
+                  DEBUG   [0.3697 0.3693]
+Dec 12 19:23:59   DEBUG   Singular values discarded:
+                  DEBUG   []
+Dec 12 19:23:59   DEBUG Zero singular values number: 0
+Dec 12 19:23:59   DEBUG nimp : 4
+Dec 12 19:23:59   DEBUG nbath: 2
+Dec 12 19:23:59 ******* Constructing impurity Hamiltonian
+Dec 12 19:23:59    INFO Two-body part
+Dec 12 19:23:59    INFO Get ERI from Lpq in AO
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     1 / 2     
+Dec 12 19:23:59   DEBUG   ERI contraction for kL:     2 / 2     
+Dec 12 19:23:59   DEBUG   ERI restore
+Dec 12 19:23:59    INFO H2 memory allocated size = 0 MB
+Dec 12 19:23:59    INFO One-body part
+Dec 12 19:23:59   DEBUG   transform hcore
+Dec 12 19:23:59   DEBUG   transform ovlp
+Dec 12 19:23:59   DEBUG   transform fock
+Dec 12 19:23:59   DEBUG   Construct JK_emb
+Dec 12 19:23:59   DEBUG   Construct JK_core
+Dec 12 19:23:59 ####### 
+                ####### solving impurity problem
+                ####### 
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265472989134148  LUMO = 0.0843985758919784
+Dec 12 19:23:59 ******* Initial guess E= -2.03200086174501  |g|= 0.00468625
+Dec 12 19:23:59 ******* macro= 0  E= -2.03201136309313  delta_E= -1.05013e-05  |g|= 1.33518e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03201136309313  delta_E= -8.88178e-16  |g|= 4.6972e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03201136309313  |g|= 4.6972e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03201136309313
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032011363093
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.098354184232158
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0643e-01 -9.5639e-03 -5.4413e-03]
+                  DEBUG     [ 3.0643e-01  4.9939e-01 -5.4413e-03 -9.5640e-03]
+                  DEBUG     [-9.5639e-03 -5.4413e-03  6.0712e-04  2.9194e-04]
+                  DEBUG     [-5.4413e-03 -9.5640e-03  2.9194e-04  6.0712e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.500001164021 (target is       0.500000000000)
+Dec 12 19:23:59   DEBUG   dmu predictions:
+                  DEBUG       value      weight
+Dec 12 19:23:59   DEBUG    -0.000003   0.006738
+Dec 12 19:23:59   DEBUG    -0.000003   0.018316
+Dec 12 19:23:59   DEBUG    -0.000003   0.049787
+Dec 12 19:23:59   DEBUG    -0.000003   0.135335
+Dec 12 19:23:59   DEBUG    -0.000003   0.367879
+Dec 12 19:23:59   DEBUG    -0.000003   1.000000
+Dec 12 19:23:59    INFO adaptive chemical potential fitting, dmu =      -0.000003144201
+Dec 12 19:23:59 ******* chemical potential fitting:
+                ******* finite difference dMu =      -0.000003144201
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG Solve impurity 0, indices: 0-3
+Dec 12 19:23:59    INFO FCI solver Run
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field
+Dec 12 19:23:59 ******* Restricted Hartree-Fock with pyscf
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* 
+                ******* 
+Dec 12 19:23:59 ******* ******** <class 'pyscf.soscf.newton_ah.SecondOrderRIHF'> ********
+Dec 12 19:23:59 ******* method = SecondOrderRIHF
+Dec 12 19:23:59 ******* initial guess = minao
+Dec 12 19:23:59 ******* damping factor = 0
+Dec 12 19:23:59 ******* level_shift factor = 0
+Dec 12 19:23:59 ******* DIIS = <class 'pyscf.scf.diis.CDIIS'>
+Dec 12 19:23:59 ******* diis_start_cycle = 1
+Dec 12 19:23:59 ******* diis_space = 12
+Dec 12 19:23:59 ******* diis_damp = 0
+Dec 12 19:23:59 ******* SCF conv_tol = 1e-13
+Dec 12 19:23:59 ******* SCF conv_tol_grad = None
+Dec 12 19:23:59 ******* SCF max_cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* ******** <class 'libdmet.solver.scf.RIHF'> Newton solver flags ********
+Dec 12 19:23:59 ******* SCF tol = 1e-13
+Dec 12 19:23:59 ******* conv_tol_grad = None
+Dec 12 19:23:59 ******* max. SCF cycles = 200
+Dec 12 19:23:59 ******* direct_scf = False
+Dec 12 19:23:59 ******* chkfile to save SCF result = test.chk
+Dec 12 19:23:59 ******* max_cycle_inner = 12
+Dec 12 19:23:59 ******* max_stepsize = 0.05
+Dec 12 19:23:59 ******* ah_start_tol = 1e+09
+Dec 12 19:23:59 ******* ah_level_shift = 0
+Dec 12 19:23:59 ******* ah_conv_tol = 1e-12
+Dec 12 19:23:59 ******* ah_lindep = 1e-14
+Dec 12 19:23:59 ******* ah_start_cycle = 1
+Dec 12 19:23:59 ******* ah_max_cycle = 40
+Dec 12 19:23:59 ******* ah_grad_trust_region = 2.5
+Dec 12 19:23:59 ******* kf_interval = 4
+Dec 12 19:23:59 ******* kf_trust_region = 5
+Dec 12 19:23:59 ******* canonicalization = True
+Dec 12 19:23:59 ******* max_memory 40000 MB (current use 217 MB)
+Dec 12 19:23:59 ******* Set conv_tol_grad to 3.16228e-07
+Dec 12 19:23:59 *******   HOMO = -0.265472474617439  LUMO = 0.0843991062389543
+Dec 12 19:23:59 ******* Initial guess E= -2.031994564201  |g|= 0.00468644
+Dec 12 19:23:59 ******* macro= 0  E= -2.03200506935188  delta_E= -1.05052e-05  |g|= 1.3355e-05  2 KF 6 JK
+Dec 12 19:23:59 ******* macro= 1  E= -2.03200506935188  delta_E= 0  |g|= 4.70376e-09  1 KF 2 JK
+Dec 12 19:23:59 ******* Canonicalize SCF orbitals
+Dec 12 19:23:59 ******* macro X = 2  E=-2.03200506935188  |g|= 4.70376e-09  total 4 KF 11 JK
+Dec 12 19:23:59 ******* converged SCF energy = -2.03200506935188
+Dec 12 19:23:59 ******* Hartree-Fock convergence: True
+Dec 12 19:23:59 ******* Hartree-Fock energy =      -2.032005069352
+Dec 12 19:23:59   DEBUG   FCI solver: mean-field converged: True
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm1
+Dec 12 19:23:59   DEBUG   FCI solver: rotate rdm1 to AO
+Dec 12 19:23:59    INFO FCI solver converged: True
+Dec 12 19:23:59    INFO FCI total energy: -2.0983478958230597
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0643e-01 -9.5640e-03 -5.4414e-03]
+                  DEBUG     [ 3.0643e-01  4.9939e-01 -5.4413e-03 -9.5641e-03]
+                  DEBUG     [-9.5640e-03 -5.4413e-03  6.0712e-04  2.9194e-04]
+                  DEBUG     [-5.4414e-03 -9.5641e-03  2.9194e-04  6.0712e-04]]]
+Dec 12 19:23:59   DEBUG -------------------------------------------------------------------------------
+Dec 12 19:23:59 ******* nelec =       0.500000000205 (target is       0.500000000000)
+Dec 12 19:23:59    INFO saving chemical potential fitting history to ./frecord
+Dec 12 19:23:59   DEBUG E0 =       0.000000000000, E1 =      -1.691632613584, E2 =       0.757611353776, E =      -0.934021259808
+Dec 12 19:23:59   DEBUG   impurity density matrix:
+                  DEBUG   [[[ 4.9939e-01  3.0643e-01 -9.5640e-03 -5.4414e-03]
+                  DEBUG     [ 3.0643e-01  4.9939e-01 -5.4413e-03 -9.5641e-03]
+                  DEBUG     [-9.5640e-03 -5.4413e-03  6.0712e-04  2.9194e-04]
+                  DEBUG     [-5.4414e-03 -9.5641e-03  2.9194e-04  6.0712e-04]]]
+Dec 12 19:23:59 *******  ** Mulliken pop on LOs **
+Dec 12 19:23:59 *******  ** Mulliken pop  **
+Dec 12 19:23:59 ******* pop of  0 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  0 H 2s            0.00061
+Dec 12 19:23:59 ******* pop of  1 H 1s            0.49939
+Dec 12 19:23:59 ******* pop of  1 H 2s            0.00061
+Dec 12 19:23:59 *******  ** Mulliken atomic charges  **
+Dec 12 19:23:59 ******* charge of    0H =      0.50000
+Dec 12 19:23:59 ******* charge of    1H =      0.50000
+Dec 12 19:23:59   DEBUG Construct Heff for DMET.
+Dec 12 19:23:59   DEBUG   imp_idx: 0-3
+Dec 12 19:23:59   DEBUG   env_idx: 4-5
+Dec 12 19:23:59    INFO FCI solver Run DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG ao2mo for DMET Hamiltonian.
+Dec 12 19:23:59   DEBUG   FCI solver: solve rdm2
+Dec 12 19:23:59   DEBUG run DMET Hamiltonian:
+                  DEBUG E0 =       0.000000000000, E1 =      -1.691632613584, E2 =       0.448555465087, E =      -1.243077148497
+Dec 12 19:23:59 ******* Local density matrix (impurity):
+Dec 12 19:23:59 ******* [[ 4.9939e-01  3.0643e-01 -9.5640e-03 -5.4414e-03]
+                *******  [ 3.0643e-01  4.9939e-01 -5.4413e-03 -9.5641e-03]
+                *******  [-9.5640e-03 -5.4413e-03  6.0712e-04  2.9194e-04]
+                *******  [-5.4414e-03 -9.5641e-03  2.9194e-04  6.0712e-04]]
+Dec 12 19:23:59 ******* nelec per cell (impurity) =       2.000000000819
+Dec 12 19:23:59 ******* Energy per cell (impurity) =      -1.243077148497
+Dec 12 19:23:59 ******* last_dmu =      -0.005071383355
+Dec 12 19:23:59 ******* E(DMET) =      -1.243077148497
+Dec 12 19:23:59 ####### 
+                ####### fitting correlation potential
+                ####### 
+Dec 12 19:23:59 ******* Using two-step vcor fitting
+Dec 12 19:23:59    INFO Impurity model stage  max 500 steps
+Dec 12 19:23:59    INFO impurity fitting? False
+Dec 12 19:23:59   DEBUG   imp_idx: 0-5
+Dec 12 19:23:59    INFO det (diagonal fitting)? False
+Dec 12 19:23:59   DEBUG   det_idx: 
+Dec 12 19:23:59    INFO Using analytic gradient for 0 T
+Dec 12 19:23:59    INFO CIAH used in minimizer
+Dec 12 19:23:59   DEBUG CIAH: CG stage. num_cg_steps = 10
+Dec 12 19:23:59   DEBUG   Iter           Value               Grad                 Step           Step relative
+                  DEBUG ---------------------------------------------------------------------------------------
+Dec 12 19:23:59   DEBUG    0       0.100535010379       0.000389229811       0.000022618122       1.303e-02
+Dec 12 19:23:59   DEBUG CG: dy (   2.21629701813e-08) <           1e-07 reached.
+Dec 12 19:23:59    INFO Optimization terminated successfully.
+Dec 12 19:23:59    INFO          Current function value: 0.100535
+Dec 12 19:23:59    INFO          Iterations: 1
+Dec 12 19:23:59    INFO          Function evaluations: 12
+Dec 12 19:23:59    INFO          Gradient evaluations: 2
+Dec 12 19:23:59    INFO Minimizer converge pattern: 3 
+Dec 12 19:23:59    INFO Current function value:      0.10053501
+Dec 12 19:23:59    INFO Norm of gradients: 0.0003892298111512387
+Dec 12 19:23:59    INFO Norm diff of x:      0.00002262
+Dec 12 19:23:59    INFO Old result used
+Dec 12 19:23:59   DEBUG   rdm1 target:
+                  DEBUG   [[[ 4.9939e-01  3.0643e-01 -9.5640e-03 -5.4414e-03  2.3502e-01 -2.3489e-01]
+                  DEBUG     [ 3.0643e-01  4.9939e-01 -5.4413e-03 -9.5641e-03  2.3502e-01  2.3490e-01]
+                  DEBUG     [-9.5640e-03 -5.4413e-03  6.0712e-04  2.9194e-04 -4.0808e-03  6.2499e-03]
+                  DEBUG     [-5.4414e-03 -9.5641e-03  2.9194e-04  6.0712e-04 -4.0808e-03 -6.2501e-03]
+                  DEBUG     [ 2.3502e-01  2.3502e-01 -4.0808e-03 -4.0808e-03  2.0022e-01 -3.4791e-06]
+                  DEBUG     [-2.3489e-01  2.3490e-01  6.2499e-03 -6.2501e-03 -3.4791e-06  7.9978e-01]]]
+Dec 12 19:23:59   DEBUG   rdm1 fitted:
+                  DEBUG   [[[ 4.9981e-01  3.3685e-01 -9.7435e-03 -5.6749e-03  2.6118e-01 -2.6114e-01]
+                  DEBUG     [ 3.3685e-01  4.9981e-01 -5.6753e-03 -9.7437e-03  2.6117e-01  2.6114e-01]
+                  DEBUG     [-9.7435e-03 -5.6753e-03  1.9286e-04  9.1288e-05 -4.8132e-03  6.5192e-03]
+                  DEBUG     [-5.6749e-03 -9.7437e-03  9.1288e-05  1.9287e-04 -4.8131e-03 -6.5201e-03]
+                  DEBUG     [ 2.6118e-01  2.6117e-01 -4.8132e-03 -4.8131e-03  1.6306e-01 -5.6078e-06]
+                  DEBUG     [-2.6114e-01  2.6114e-01  6.5192e-03 -6.5201e-03 -5.6078e-06  8.3694e-01]]]
+Dec 12 19:23:59 ******* residue (begin) =       0.100535032541
+Dec 12 19:23:59    INFO residue (end)   =       0.100535010379
+Dec 12 19:23:59 ******* residue (begin) =       0.100535032541
+Dec 12 19:23:59 ******* residue (end)   =       0.100535010379
+Dec 12 19:23:59 ******* Keep trace of vcor unchanged
+Dec 12 19:23:59 ******* trace of vcor: [5.5143e-06 5.5143e-06]
+Dec 12 19:23:59 ####### 
+                ####### DMET Progress
+                ####### 
+Dec 12 19:23:59 *******   Iter         Energy                 dE                RdmErr                Nelec                 dVcor      DIIS
+Dec 12 19:23:59 *******    0      -1.243371414160          -1.243e+00       0.100786195514       0.500000134658          2.47023e-01   0  0
+Dec 12 19:23:59 *******    1      -1.243155092146           2.163e-04       0.100944730030       0.499999978845          1.82879e-04   0  0
+Dec 12 19:23:59 *******    2      -1.243096954407           5.814e-05       0.100693176814       0.500000039048          1.43759e-04   0  0
+Dec 12 19:23:59 *******    3      -1.243089259230           7.695e-06       0.100574441510       0.499999940440          2.37683e-06   0  0
+Dec 12 19:23:59 *******    4      -1.243079555182           9.704e-06       0.100542361095       0.499999996586          2.14750e-06   0  0
+Dec 12 19:23:59 *******    5      -1.243076570258           2.985e-06       0.100533218668       0.499999999717          6.41520e-06   1  0
+Dec 12 19:23:59 *******    6      -1.243077148497          -5.782e-07       0.100535010379       0.500000000205          2.09655e-06   2  0
+Dec 12 19:23:59 
